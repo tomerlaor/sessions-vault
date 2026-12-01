@@ -5,6 +5,9 @@ on:
     branches: [main, dev]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   rust:
     name: Rust — fmt, clippy & test
@@ -72,6 +75,10 @@ jobs:
         if: steps.pkg_check.outputs.exists == 'true'
         run: npm ci
 
+      - name: Check Tauri npm/crate versions
+        if: steps.pkg_check.outputs.exists == 'true'
+        run: node scripts/check-tauri-versions.mjs
+
       - name: Prettier check
         if: steps.pkg_check.outputs.exists == 'true'
         run: npx prettier --check .
@@ -106,4 +113,5 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: src-tauri/Cargo.toml
+          arguments: --all-features --locked --config deny.toml
           command: check advisories
