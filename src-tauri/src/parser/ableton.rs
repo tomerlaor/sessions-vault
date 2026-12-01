@@ -50,6 +50,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                             if attr.key.as_ref() == b"MajorVersion" {
                                 fields.daw_version =
                                     Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                break;
                             }
                         }
                     }
@@ -90,6 +91,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                                 if let Ok(v) = std::str::from_utf8(&attr.value) {
                                     fields.bpm = v.parse().ok();
                                 }
+                                break;
                             }
                         }
                         in_tempo_manual = false;
@@ -100,6 +102,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                                 if let Ok(v) = std::str::from_utf8(&attr.value) {
                                     fields.time_signature_numerator = v.parse().ok();
                                 }
+                                break;
                             }
                         }
                     }
@@ -111,6 +114,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                                     fields.time_signature_denominator =
                                         v.parse::<u32>().ok().map(|n| 1u32 << n);
                                 }
+                                break;
                             }
                         }
                         in_time_sig = false;
@@ -121,6 +125,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                                 scale_root = std::str::from_utf8(&attr.value)
                                     .ok()
                                     .and_then(|v| v.parse().ok());
+                                break;
                             }
                         }
                     }
@@ -129,6 +134,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                             if attr.key.as_ref() == b"Value" {
                                 scale_name =
                                     Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                break;
                             }
                         }
                     }
@@ -142,6 +148,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                                         }
                                     }
                                 }
+                                break;
                             }
                         }
                     }
@@ -460,6 +467,16 @@ mod tests {
         );
     }
 
+    // With duplicate-attribute checks off, quick-xml no longer flattens away
+    // repeated attribute names, so the loops must keep the first match.
+    #[test]
+    fn first_duplicate_attribute_wins() {
+        let xml = r#"<?xml version="1.0"?><Ableton MajorVersion="11" MajorVersion="99"><LiveSet></LiveSet></Ableton>"#;
+        let (_dir, path) = make_als_file(xml);
+        let result = parse(&path).unwrap();
+        assert_eq!(result.daw_version, Some("11".to_string()));
+    }
+
     fn sample_ref(abs: &str, rel: &str) -> String {
         format!(
             r#"<AudioClip><SampleRef><FileRef><RelativePathType Value="3" /><RelativePath Value="{rel}" /><Name Value="x.wav" /><Path Value="{abs}" /><SourceContext><SourceContext><OriginalFileRef><FileRef><Path Value="/original/never/counted.wav" /></FileRef></OriginalFileRef></SourceContext></SourceContext></FileRef></SampleRef></AudioClip>"#
@@ -524,6 +541,30 @@ mod tests {
         let (dir, path) = make_als_file(&als_with(&[]));
         let _keep = dir;
         assert_eq!(inspect_media(&path), Some(MediaReport::default()));
+    }
+
+    // RUSTSEC-2026-0194: the Path/Value attribute lookup in inspect_media must
+    // not pay quadratic cost when a tag carries many attributes before Value.
+    #[test]
+    fn inspect_media_many_attributes_quickly() {
+        let mut attrs = String::new();
+        for i in 0..40_000 {
+            attrs.push_str(&format!(" a{i}=\"\""));
+        }
+        let xml = format!(
+            r#"<?xml version="1.0"?><Ableton MajorVersion="11"><LiveSet><AudioClip><SampleRef><FileRef><Path{attrs} Value="/x.wav" /></FileRef></SampleRef></AudioClip></LiveSet></Ableton>"#
+        );
+        let (_dir, path) = make_als_file(&xml);
+
+        let start = std::time::Instant::now();
+        let result = inspect_media(&path);
+        let elapsed = start.elapsed();
+
+        assert_eq!(result.map(|r| r.total), Some(1));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "inspect_media() took {elapsed:?}, expected under 2s"
+        );
     }
 
     #[test]
