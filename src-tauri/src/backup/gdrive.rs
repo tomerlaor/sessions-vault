@@ -1,3 +1,4 @@
+use super::limits;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::Rng;
 use sha2::{Digest, Sha256};
@@ -437,7 +438,16 @@ fn create_temp_zip(dest: &Path) -> std::io::Result<File> {
 /// vs `gdrive-api` distinction). Callers are responsible for deleting the
 /// returned path once they're done restoring from it (success or error) —
 /// see `delete_temp_download`.
-pub async fn download(file_id: &str, access_token: &str) -> Result<PathBuf, String> {
+///
+/// `expected_size` is the backup row's recorded `sizeBytes` (#117 M2): the
+/// download aborts once more than that plus a small margin has been
+/// written, or past `limits::FALLBACK_DOWNLOAD_CAP_BYTES` if the size is
+/// unknown. The temp file is removed on any abort via `TempFileGuard`.
+pub async fn download(
+    file_id: &str,
+    access_token: &str,
+    expected_size: Option<u64>,
+) -> Result<PathBuf, String> {
     if !is_valid_file_id(file_id) {
         return Err(format!("invalid Google Drive file id: {file_id}"));
     }
@@ -457,11 +467,28 @@ pub async fn download(file_id: &str, access_token: &str) -> Result<PathBuf, Stri
         return Err(format!("download failed: HTTP {}", resp.status()));
     }
 
+    // Fail before writing anything if the server already told us the body
+    // is too big.
+    if let Some(len) = resp.content_length() {
+        if limits::download_exceeds_cap(len, expected_size) {
+            return Err(format!(
+                "download of {len} bytes exceeds the expected size cap"
+            ));
+        }
+    }
+
     let dest = unique_temp_zip_path();
     let guard = TempFileGuard(Some(dest.clone()));
     let mut file = create_temp_zip(&dest).map_err(|e| format!("create temp file: {e}"))?;
 
+    let mut written: u64 = 0;
     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download: {e}"))? {
+        written += chunk.len() as u64;
+        if limits::download_exceeds_cap(written, expected_size) {
+            return Err(format!(
+                "download exceeded the expected size cap ({written} bytes written)"
+            ));
+        }
         file.write_all(&chunk)
             .map_err(|e| format!("write temp file: {e}"))?;
     }
