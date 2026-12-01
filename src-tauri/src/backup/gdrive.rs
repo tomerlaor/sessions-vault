@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::Rng;
 use sha2::{Digest, Sha256};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -410,6 +410,26 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Creates the local temp file a Drive download is written into. Mode
+/// 0o600 on Unix (#117 L3: the file previously ended up 0644, readable by
+/// anyone else on the machine while a restore is in progress); Windows has
+/// no equivalent bit, so `create_new` (unique name, no overwrite) is the
+/// only protection there, same as before.
+#[cfg(unix)]
+fn create_temp_zip(dest: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)
+}
+
+#[cfg(not(unix))]
+fn create_temp_zip(dest: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(dest)
+}
+
 /// Downloads a Drive file to a freshly created temp file and returns its
 /// path, streaming the response instead of buffering it whole in memory.
 /// Used by restore when a backup's `destination` is a bare Drive file ID
@@ -439,11 +459,7 @@ pub async fn download(file_id: &str, access_token: &str) -> Result<PathBuf, Stri
 
     let dest = unique_temp_zip_path();
     let guard = TempFileGuard(Some(dest.clone()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dest)
-        .map_err(|e| format!("create temp file: {e}"))?;
+    let mut file = create_temp_zip(&dest).map_err(|e| format!("create temp file: {e}"))?;
 
     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download: {e}"))? {
         file.write_all(&chunk)
@@ -540,6 +556,27 @@ mod tests {
         );
         assert_eq!(percent_encode_path_segment("a/b"), "a%2Fb");
         assert_eq!(percent_encode_path_segment("a b"), "a%20b");
+    }
+
+    // ── create_temp_zip ──────────────────────────────────────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn creates_the_temp_zip_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("gdrive-test-scratch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("mode-test-{}.zip", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let file = create_temp_zip(&path).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 
     // ── delete_temp_download ─────────────────────────────────────────────────
