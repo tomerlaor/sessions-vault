@@ -46,7 +46,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                 let tag = std::str::from_utf8(name_bytes.as_ref()).unwrap_or("");
                 match tag {
                     "Ableton" => {
-                        for attr in e.attributes().flatten() {
+                        for attr in e.attributes().with_checks(false).flatten() {
                             if attr.key.as_ref() == b"MajorVersion" {
                                 fields.daw_version =
                                     Some(String::from_utf8_lossy(&attr.value).into_owned());
@@ -61,7 +61,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                     }
                     "MidiClip" | "AudioClip" => {
                         // Session clips use Time="-63072000"; arrangement clips have real positions
-                        let is_arrangement = e.attributes().flatten().any(|a| {
+                        let is_arrangement = e.attributes().with_checks(false).flatten().any(|a| {
                             a.key.as_ref() == b"Time"
                                 && std::str::from_utf8(&a.value)
                                     .map(|v| v.parse::<f64>().map(|t| t >= 0.0).unwrap_or(false))
@@ -85,7 +85,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                 let tag = std::str::from_utf8(name_bytes.as_ref()).unwrap_or("");
                 match tag {
                     "Manual" if in_tempo_manual => {
-                        for attr in e.attributes().flatten() {
+                        for attr in e.attributes().with_checks(false).flatten() {
                             if attr.key.as_ref() == b"Value" {
                                 if let Ok(v) = std::str::from_utf8(&attr.value) {
                                     fields.bpm = v.parse().ok();
@@ -95,7 +95,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                         in_tempo_manual = false;
                     }
                     "TimeSignatureNumerator" if in_time_sig => {
-                        for attr in e.attributes().flatten() {
+                        for attr in e.attributes().with_checks(false).flatten() {
                             if attr.key.as_ref() == b"Value" {
                                 if let Ok(v) = std::str::from_utf8(&attr.value) {
                                     fields.time_signature_numerator = v.parse().ok();
@@ -104,7 +104,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                         }
                     }
                     "TimeSignatureDenominator" if in_time_sig => {
-                        for attr in e.attributes().flatten() {
+                        for attr in e.attributes().with_checks(false).flatten() {
                             if attr.key.as_ref() == b"Value" {
                                 if let Ok(v) = std::str::from_utf8(&attr.value) {
                                     // Stored as a power-of-2 exponent: 2 → 4 (quarter note)
@@ -116,7 +116,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                         in_time_sig = false;
                     }
                     "RootNote" if in_scale_info => {
-                        for attr in e.attributes().flatten() {
+                        for attr in e.attributes().with_checks(false).flatten() {
                             if attr.key.as_ref() == b"Value" {
                                 scale_root = std::str::from_utf8(&attr.value)
                                     .ok()
@@ -125,7 +125,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                         }
                     }
                     "Name" if in_scale_info => {
-                        for attr in e.attributes().flatten() {
+                        for attr in e.attributes().with_checks(false).flatten() {
                             if attr.key.as_ref() == b"Value" {
                                 scale_name =
                                     Some(String::from_utf8_lossy(&attr.value).into_owned());
@@ -133,7 +133,7 @@ pub fn parse(path: &Path) -> Option<ProjectMetadata> {
                         }
                     }
                     "CurrentEnd" if in_arrangement_clip => {
-                        for attr in e.attributes().flatten() {
+                        for attr in e.attributes().with_checks(false).flatten() {
                             if attr.key.as_ref() == b"Value" {
                                 if let Ok(v) = std::str::from_utf8(&attr.value) {
                                     if let Ok(end) = v.parse::<f64>() {
@@ -268,6 +268,7 @@ pub fn inspect_media(path: &Path) -> Option<MediaReport> {
             };
             if let Some(v) = e
                 .attributes()
+                .with_checks(false)
                 .flatten()
                 .find(|a| a.key.as_ref() == b"Value")
             {
@@ -432,6 +433,31 @@ mod tests {
         let path = dir.path().join("bad.als");
         std::fs::write(&path, b"not gzip").unwrap();
         assert!(parse(&path).is_none());
+    }
+
+    // RUSTSEC-2026-0194: quick-xml's default Attributes iterator checks for
+    // duplicate names with quadratic cost. A tag with many attributes must
+    // not cause parse() to blow up.
+    #[test]
+    fn parses_many_attributes_quickly() {
+        let mut attrs = String::new();
+        for i in 0..40_000 {
+            attrs.push_str(&format!(" a{i}=\"\""));
+        }
+        let xml = format!(
+            r#"<?xml version="1.0"?><Ableton MajorVersion="11"{attrs}><LiveSet></LiveSet></Ableton>"#
+        );
+        let (_dir, path) = make_als_file(&xml);
+
+        let start = std::time::Instant::now();
+        let result = parse(&path);
+        let elapsed = start.elapsed();
+
+        assert_eq!(result.map(|r| r.daw_version), Some(Some("11".to_string())));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "parse() took {elapsed:?}, expected under 1s"
+        );
     }
 
     fn sample_ref(abs: &str, rel: &str) -> String {
