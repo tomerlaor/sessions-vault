@@ -7,7 +7,7 @@ on:
 
 jobs:
   rust:
-    name: Rust — fmt & clippy
+    name: Rust — fmt, clippy & test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,10 +40,14 @@ jobs:
 
       - name: cargo clippy
         if: steps.cargo_check.outputs.exists == 'true'
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked -- -D warnings
+
+      - name: cargo test
+        if: steps.cargo_check.outputs.exists == 'true'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
   frontend:
-    name: Frontend — prettier & eslint
+    name: Frontend — prettier, eslint & vitest
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +65,7 @@ jobs:
         if: steps.pkg_check.outputs.exists == 'true'
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -75,3 +79,31 @@ jobs:
       - name: ESLint
         if: steps.pkg_check.outputs.exists == 'true'
         run: npx eslint .
+
+      - name: Vitest
+        if: steps.pkg_check.outputs.exists == 'true'
+        run: npx vitest run
+
+  rust-advisories:
+    name: Rust — cargo-deny advisories
+    runs-on: ubuntu-latest
+    # Advisory findings should be visible but must not block the PR.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if Cargo.toml exists
+        id: cargo_check
+        run: |
+          if [ -f "src-tauri/Cargo.toml" ]; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: cargo-deny advisories
+        if: steps.cargo_check.outputs.exists == 'true'
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: src-tauri/Cargo.toml
+          command: check advisories
