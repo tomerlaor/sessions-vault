@@ -183,6 +183,30 @@ export function handleConsentEscape(
   opts.onDismiss();
 }
 
+// What the Tab Agent consent dialog's "Use cloud" should do once the user
+// confirms, given the provider the dialog actually showed (`consentProvider`)
+// and whatever AIConfig is live right now. A provider change while the
+// dialog was open (e.g. Settings changed in another window) must never
+// result in consent being stamped for a provider the user never saw (#112
+// item 1).
+export type ConsentConfirmDecision =
+  | { action: "confirm"; provider: AIProvider }
+  | { action: "reconsent"; provider: AIProvider }
+  | { action: "use_local" };
+
+export function resolveConsentConfirm(
+  consentProvider: AIProvider,
+  current: AIConfig,
+): ConsentConfirmDecision {
+  if (current.provider === consentProvider) {
+    return { action: "confirm", provider: consentProvider };
+  }
+  if (isCloudProvider(current.provider)) {
+    return { action: "reconsent", provider: current.provider };
+  }
+  return { action: "use_local" };
+}
+
 // Settings → AI Assistant "Revoke" for the lyrics helper: clears only the
 // lyrics consent fields, leaving provider/key/model untouched.
 export function revokeLyricsCloudConsent(cfg: LyricsAIConfig): LyricsAIConfig {

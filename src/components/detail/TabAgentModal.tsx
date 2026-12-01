@@ -17,6 +17,7 @@ import { parseLyricsStructure } from "../../lib/lyrics-structure";
 import {
   isCloudProvider,
   pickLocalProvider,
+  resolveConsentConfirm,
   resolveTabAgentLoad,
   shouldStartWizardOnLocalConfigChange,
   switchToLocalAIConfig,
@@ -284,7 +285,7 @@ export default function TabAgentModal({ project, onInsert, onClose }: Props) {
   }, [project]);
 
   const handleConsentUseCloud = async () => {
-    if (consentBusy) return;
+    if (consentBusy || !consentProvider) return;
     setConsentBusy(true);
     try {
       const current = await getAIConfigWithoutKey();
@@ -292,10 +293,24 @@ export default function TabAgentModal({ project, onInsert, onClose }: Props) {
         setStep("no-config");
         return;
       }
+      // The provider may have changed (e.g. via Settings in another
+      // window) while this dialog was open — bind consent to the provider
+      // it actually showed, never to whatever is live now (#112 item 1).
+      const decision = resolveConsentConfirm(consentProvider, current);
+      if (decision.action === "reconsent") {
+        setConsentProvider(decision.provider);
+        setConsentBaseUrl(current.baseUrl ?? "");
+        return;
+      }
+      if (decision.action === "use_local") {
+        applyResolvedConfig(resolveFeatureConfig(current, "tabAgent"));
+        setConsentProvider(null);
+        return;
+      }
       const next: AIConfig = {
         ...current,
         tabAgentCloudConsentAt: Date.now(),
-        tabAgentCloudConsentProvider: current.provider,
+        tabAgentCloudConsentProvider: decision.provider,
       };
       await setAIConfig(next);
       setConsentProvider(null);
