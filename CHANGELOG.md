@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Build
+
+* Track `src-tauri/Cargo.lock`, set the crate MSRV to Rust 1.90, and run CI and release builds with `--locked` so dependency resolution stays reproducible and cannot pull crates that need a newer rustc.
+
 ### Bug Fixes
 
 * Existing users will be asked for AI cloud consent once more, because consent is now tied to the current provider (lyrics helper and Tab Agent).
