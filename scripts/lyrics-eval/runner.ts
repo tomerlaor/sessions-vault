@@ -4,6 +4,7 @@
 // ever invoked from the `eval` CLI command, never from tests.
 import type { LanguageModelUsage } from "ai";
 import {
+  generateLyricsLineCandidates,
   generateNextWordOptions,
   isLyricsModelDecisions,
   streamLyricsSuggestion,
@@ -12,12 +13,15 @@ import {
   type LyricsRankerStageMetrics,
 } from "../../src/lib/ai";
 import {
+  buildLyricsCandidatesPrompt,
   buildLyricsSuggestionPrompt,
   buildNextWordOptionsPrompt,
   chorusMirrorLine,
+  computeCandidateTarget,
   normalizeNextWord,
   normalizeNextWordOptions,
   PROMPT_VERSION,
+  rankLineCandidates,
   type LyricsSuggestionInput,
   type NextWordOption,
 } from "../../src/lib/lyrics-ai";
@@ -122,6 +126,10 @@ export interface EvalRunResult {
     // src/lib/lyrics-ai.ts's PROMPT_VERSION at run time, so a saved report
     // can be matched back to the prompt wording that produced it.
     promptVersion?: string;
+    // R5: true when completion/next_line/alternative went through the new
+    // multi-candidate path (--candidates) instead of the legacy
+    // single-line stream. next_word is unaffected either way.
+    candidatesMode?: boolean;
   };
   cases: CaseResult[];
 }
@@ -316,9 +324,92 @@ function errorTrial(
   };
 }
 
+// R5 ("new") path for completion/next_line/alternative: one structured
+// generateLyricsLineCandidates call, sanitized/validated/ranked locally the
+// same way the app does (lyrics-ai.ts's rankLineCandidates). `checks` scores
+// the TOP-RANKED candidate only (consistent with the eval's pre-R5 behavior
+// of scoring the one thing a writer would actually see/accept) —
+// `candidates`/`pickedIndex` still record every raw candidate the model
+// returned, each scored independently, via the same ScoredCandidate shape
+// the decisions picker-accuracy report already uses, so a --candidates run
+// against a decisions model is reported the same way a legacy run is.
+async function runLineCandidatesTrial(
+  cfg: AIConfig,
+  fixture: EvalFixture,
+  promptInput: Omit<LyricsSuggestionInput, "mode">,
+  ctx: CheckContext,
+): Promise<TrialOutcome> {
+  const input: LyricsSuggestionInput = { ...promptInput, mode: fixture.mode };
+  const { system, prompt } = buildLyricsCandidatesPrompt(input);
+  let metrics: LyricsCallMetrics | undefined;
+  const result = await generateLyricsLineCandidates(
+    cfg,
+    system,
+    prompt,
+    undefined,
+    (m) => {
+      metrics = m;
+    },
+  );
+  const reasoningTokens = reasoningTokensFrom(metrics?.usage);
+  const rawTexts = result.candidates.map((c) => c.text);
+
+  const target = computeCandidateTarget(input);
+  const allow = chorusMirrorLine(
+    fixture.lyrics,
+    fixture.cursor,
+    fixture.mode === "next_line",
+  );
+  const ranked = rankLineCandidates(rawTexts, {
+    mode: fixture.mode,
+    textBeforeCursor: ctx.linePrefix,
+    lyrics: fixture.lyrics,
+    allow,
+    target,
+  });
+  const top = ranked.candidates[0]?.text ?? "";
+
+  if (!top) {
+    return errorTrial("no candidates survived local validation", {
+      ttftMs: metrics?.ttftMs ?? null,
+      totalMs: metrics?.totalMs ?? 0,
+      usage: metrics?.usage,
+      finishReason: metrics?.finishReason,
+      reasoningTokens,
+      rawOutput: JSON.stringify(rawTexts),
+    });
+  }
+
+  const scored = scoreUnrankedCandidates(rawTexts, 0, fixture, ctx);
+  return {
+    rawOutput: JSON.stringify(rawTexts),
+    ttftMs: metrics?.ttftMs ?? null,
+    totalMs: metrics?.totalMs ?? 0,
+    usage: metrics?.usage,
+    finishReason: metrics?.finishReason,
+    reasoningTokens,
+    generator: metrics?.generator,
+    ranker: metrics?.ranker,
+    candidates: scored?.candidates,
+    pickedIndex: scored?.pickedIndex,
+    checks: scoreText(top, fixture, ctx),
+  };
+}
+
+export interface RunTrialOptions {
+  // R5: completion/next_line/alternative go through the one-shot
+  // generateLyricsLineCandidates call (sanitized/validated/ranked locally)
+  // instead of the legacy single-line streamLyricsSuggestion path. next_word
+  // is unaffected either way (unchanged by R5). Default false, so an
+  // existing `npm run ai -- eval` run is unaffected unless --candidates is
+  // passed — see docs/ai-eval.md for how to compare the two on one commit.
+  candidates?: boolean;
+}
+
 export async function runTrial(
   cfg: AIConfig,
   fixture: EvalFixture,
+  options?: RunTrialOptions,
 ): Promise<TrialOutcome> {
   const cursor = deriveCursorInfo(fixture);
   const promptInput = buildPromptInput(fixture, cursor);
@@ -394,6 +485,10 @@ export async function runTrial(
           ),
         },
       };
+    }
+
+    if (options?.candidates) {
+      return await runLineCandidatesTrial(cfg, fixture, promptInput, ctx);
     }
 
     const { system, prompt } = buildLyricsSuggestionPrompt({
@@ -499,6 +594,7 @@ export async function runEval(
   fixtures: EvalFixture[],
   n: number,
   onProgress?: (info: { caseId: string; done: number; total: number }) => void,
+  options?: RunTrialOptions,
 ): Promise<EvalRunResult> {
   await loadEnglishDict(); // so English syllable/rhyme checks are dictionary-backed
 
@@ -509,7 +605,7 @@ export async function runEval(
   for (const fixture of fixtures) {
     const trials: TrialOutcome[] = [];
     for (let i = 0; i < n; i++) {
-      trials.push(await runTrial(cfg, fixture));
+      trials.push(await runTrial(cfg, fixture, options));
       done++;
       onProgress?.({ caseId: fixture.id, done, total });
     }
@@ -533,6 +629,7 @@ export async function runEval(
       fixtureCount: fixtures.length,
       generatorModel: decisions ? cfg.lyricsGeneratorModel : undefined,
       promptVersion: PROMPT_VERSION,
+      candidatesMode: options?.candidates ?? false,
     },
     cases,
   };

@@ -57,6 +57,40 @@ npm run ai -- eval --model anthropic/claude-haiku-5.5 --n 3 --rubric --reasoning
 npm run ai -- eval --model anthropic/claude-haiku-5.5 --n 3 --rubric
 ```
 
+## R5: comparing the legacy single-line path against multi-candidate
+
+`completion`/`next_line`/`alternative` can run two ways:
+
+- **Legacy (default):** one streamed single line (`streamLyricsSuggestion`).
+- **`--line-candidates`** (or env `LYRICS_EVAL_LINE_CANDIDATES=1`): one
+  structured `generateLyricsLineCandidates` call asking for several (usually 3) meaningfully different candidates, then sanitized/validated/ranked
+  locally the same way the app does (`src/lib/lyrics-ai.ts`'s
+  `rankLineCandidates`). `next_word` is unchanged either way — it already
+  returned several options before R5.
+
+Both modes score **the top-ranked candidate** — the one thing a writer would
+actually see first (ghost text) or get back (legacy stream) — so format/
+syllable/rhyme/noCopy/language/cliché pass rates are directly comparable
+between a legacy run and a `--line-candidates` run of the same fixtures. The
+JSON report's `candidates`/`pickedIndex` fields additionally record every
+raw candidate the model returned under `--line-candidates`, each scored
+independently (same shape the decisions picker-accuracy section already
+uses), in case you want to look at candidate diversity rather than just the
+winner.
+
+```bash
+# Before (legacy single-line stream):
+npm run ai -- eval --model anthropic/claude-haiku-5.5 --reasoning off --n 3
+
+# After (R5 multi-candidate):
+npm run ai -- eval --model anthropic/claude-haiku-5.5 --reasoning off --n 3 --line-candidates
+```
+
+The two runs write separate files (`--line-candidates` adds a
+`-line-candidates` suffix to the result filename) so neither overwrites the
+other; diff the two `.md` reports' per-check pass rates to see the before/
+after delta.
+
 ## Decisions models
 
 Some OpenRouter models (e.g. `typesafe/jev-1.14`, `typesafe/jev-router`,
