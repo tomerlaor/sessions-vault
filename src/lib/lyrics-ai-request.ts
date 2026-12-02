@@ -7,8 +7,10 @@ import {
   streamLyricsSuggestion,
   generateNextWordOptions,
   generatePopupSuggestions,
+  generateLyricsLineCandidates,
   nextWordOptionsSchema,
   popupSuggestionsSchema,
+  type LyricsLineCandidatesResult,
 } from "./ai";
 import { isLocalProvider } from "./lyrics-privacy";
 import type { TraceContext } from "./ai-trace";
@@ -373,14 +375,61 @@ export function requestPopupSuggestions(params: {
   aiConfig: AIConfig;
   system: string;
   prompt: string;
+  // R5: the popup's schema only allows these modes (ai.ts's
+  // buildPopupSuggestionsSchema) — kept out of the cache key on purpose,
+  // same as before: buildLyricsPopupPrompt's own instructions text already
+  // varies with enabledModes, so system/prompt already change together
+  // with it.
+  enabledModes: LyricSuggestionMode[];
   signal?: AbortSignal;
   cache: LruCache<string, PopupSuggestionsResult>;
   timeoutMs?: number;
   trace?: TraceContext;
 }): Promise<RequestOutcome<PopupSuggestionsResult>> {
+  const { enabledModes, ...rest } = params;
+  return requestCachedObject({
+    ...rest,
+    cacheMode: "popup",
+    call: (cfg, system, prompt, signal, options) =>
+      generatePopupSuggestions(
+        cfg,
+        system,
+        prompt,
+        enabledModes,
+        signal,
+        options,
+      ),
+  });
+}
+
+export type LyricsLineCandidatesCacheResult = LyricsLineCandidatesResult;
+
+// R5: completion/next_line/alternative's multi-candidate structured call,
+// cached/timed/aborted the same way as the other object requests above.
+// Sanitizing, validating and ranking the raw candidates into what's shown
+// happens one layer up (lyrics-ai.ts's rankLineCandidates), not here — this
+// stays a thin, generic cache+abort wrapper like its next_word/popup
+// siblings.
+export function requestLyricsLineCandidates(params: {
+  aiConfig: AIConfig;
+  cacheMode: string; // the suggestion mode — part of the cache key
+  system: string;
+  prompt: string;
+  signal?: AbortSignal;
+  cache: LruCache<string, LyricsLineCandidatesCacheResult>;
+  timeoutMs?: number;
+  trace?: TraceContext;
+}): Promise<RequestOutcome<LyricsLineCandidatesCacheResult>> {
   return requestCachedObject({
     ...params,
-    cacheMode: "popup",
-    call: generatePopupSuggestions,
+    call: (cfg, system, prompt, signal, options) =>
+      generateLyricsLineCandidates(
+        cfg,
+        system,
+        prompt,
+        signal,
+        undefined,
+        options,
+      ),
   });
 }
