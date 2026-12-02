@@ -922,7 +922,7 @@ const MODE_INSTRUCTIONS_HE: Record<LyricSuggestionMode, string> = {
 // Stamped on every span's promptVersion (T1, #89) so later prompt rewrites
 // are comparable by version in the eval report. Bump this — and only
 // this — when prompt wording changes; it is not tied to app releases.
-export const PROMPT_VERSION = "2026-11-21.3";
+export const PROMPT_VERSION = "2026-11-21.4";
 
 // Stable id for a span's promptId, e.g. "lyrics.inline.next_line.he". Mirrors
 // the (mode, language) pair buildLyricsSuggestionPrompt already branches on,
@@ -1013,6 +1013,244 @@ export function buildLyricsPopupPrompt(input: LyricsPopupInput): {
   const prompt = `Full lyrics so far (⟨CURSOR⟩ marks the cursor):\n${lyricsBlock || "(empty)"}\n\nCurrent line: "${input.currentLine}"`;
 
   return { system, prompt };
+}
+
+// ─── R5: multi-candidate line suggestions ──────────────────────────────────
+// completion/next_line/alternative now ask the model for several
+// meaningfully different one-line candidates in a single structured call
+// (see src/lib/ai.ts's generateLyricsLineCandidates) instead of one streamed
+// line. Everything below is the pure, locally-run half of that pipeline:
+// sanitizing each candidate, computing what a line at this cursor should
+// look like (reusing the exact same target logic the prompt text itself is
+// built from, above), and validating/ranking/deduping the model's reply —
+// never trusting the model's own self-reported endWord/intendedRhyme.
+
+// A model that disobeys "don't repeat the prefix" and echoes the whole line
+// (prefix + continuation) back for `completion` would otherwise double the
+// prefix once smartJoinCompletion glues it on. Only strips at a genuine word
+// boundary (the matched prefix is followed by nothing, whitespace, or
+// punctuation) — never mid-word — so a textBeforeCursor that ends mid-word
+// (e.g. "I wan") is left alone rather than risk corrupting a real reply.
+function stripEchoedPrefix(text: string, textBeforeCursor: string): string {
+  const prefix = textBeforeCursor.trim();
+  if (!prefix) return text;
+  if (!text.toLowerCase().startsWith(prefix.toLowerCase())) return text;
+  const rest = text.slice(prefix.length);
+  if (rest !== "" && !/^[\s.,!?;:]/.test(rest)) return text;
+  return rest.replace(/^\s+/, "");
+}
+
+// The single sanitizer every candidate (from any of the three line modes,
+// any generation path) goes through before it's shown or validated: first
+// line only, no wrapping quotes/backticks/labels (sanitizeLyricsOutput,
+// lyrics-sanitize.ts), and — completion only — no doubled prefix.
+export function sanitizeSuggestion(
+  raw: string,
+  opts: { mode: SanitizeMode; textBeforeCursor?: string },
+): string {
+  let text = sanitizeLyricsOutput(raw, opts.mode);
+  if (text && opts.mode === "completion" && opts.textBeforeCursor) {
+    text = stripEchoedPrefix(text, opts.textBeforeCursor);
+  }
+  return text;
+}
+
+export interface CandidateTarget {
+  lang: ProsodyLang;
+  syllables?: [number, number];
+  rhymeWith?: string;
+}
+
+// Mirrors exactly the target logic buildInlineUserPrompt already uses to
+// WORD the prompt for each mode, so "what was asked for" and "what's
+// validated" never drift apart — see impliedRhymeTarget/remainingSyllableTarget
+// (completion) and nextLineTargets (next_line) above. `alternative` has no
+// rhyme requirement; its syllable target is "about as long as the original
+// line", the same ±2 heuristic used elsewhere in this file.
+export function computeCandidateTarget(
+  input: LyricsSuggestionInput,
+): CandidateTarget {
+  const hebrew = detectHebrewContext(input);
+  const lang: ProsodyLang = hebrew ? "he" : "en";
+
+  if (input.mode === "completion") {
+    const { draft, cursor } = draftBeforeCurrentLine(
+      input.lyrics,
+      input.selectionStart,
+    );
+    const targets = nextLineTargets(draft, cursor);
+    const syllables = remainingSyllableTarget(
+      input.textBeforeCursor,
+      targets.syllables,
+      lang,
+    );
+    const rhyme = impliedRhymeTarget(draft, cursor);
+    return { lang, syllables, rhymeWith: rhyme?.word };
+  }
+
+  if (input.mode === "next_line") {
+    const targets = nextLineTargets(input.lyrics, input.selectionStart);
+    return { lang, syllables: targets.syllables, rhymeWith: targets.rhymeWith };
+  }
+
+  // alternative: no rhyme requirement, just a similar length.
+  const cleanedLine = cleanLine(input.currentLine) || input.currentLine;
+  const count = countSyllables(cleanedLine, lang);
+  return {
+    lang,
+    syllables: count > 0 ? [Math.max(1, count - 2), count + 2] : undefined,
+  };
+}
+
+export interface RankedLineCandidate {
+  text: string;
+  rhyme: "perfect" | "slant" | "none";
+  syllables: number;
+  // Whether this candidate satisfies every target that was actually given
+  // (a missing target is never a failure condition for it).
+  passes: boolean;
+}
+
+export interface RankLineCandidatesResult {
+  // Best-first, capped at 3. Empty when every raw candidate sanitized away
+  // to nothing or was a verbatim copy of an existing line.
+  candidates: RankedLineCandidate[];
+  // True only when `candidates` holds exactly one entry that did NOT pass
+  // validation — every candidate failed, so the single best-ranked one is
+  // kept so the UI can still offer it, flagged with a "may not rhyme" hint.
+  mayNotRhyme: boolean;
+}
+
+const RHYME_RANK: Record<RankedLineCandidate["rhyme"], number> = {
+  perfect: 0,
+  slant: 1,
+  none: 2,
+};
+
+function syllableDistance(
+  n: number,
+  target: [number, number] | undefined,
+): number {
+  if (!target) return 0;
+  const [min, max] = target;
+  if (n < min) return min - n;
+  if (n > max) return n - max;
+  return 0;
+}
+
+// Sanitizes, drops verbatim copies, dedupes (case/whitespace-insensitive),
+// scores each survivor against `target` with the local prosody engine
+// (never the model's own endWord/intendedRhyme — same "verify, don't
+// trust" stance as verifyNextWordRhymes above), and ranks perfect > slant >
+// none, then by closeness to the syllable target. Array.prototype.sort is
+// stable (ES2019+), so equally-ranked candidates keep the model's/ranker's
+// original relative order. Top 3 of whatever passes; if NOTHING passes,
+// returns just the single best-ranked candidate with mayNotRhyme: true
+// rather than showing nothing at all.
+export function rankLineCandidates(
+  rawTexts: string[],
+  opts: {
+    mode: SanitizeMode;
+    textBeforeCursor?: string;
+    lyrics: string;
+    allow?: string;
+    target: CandidateTarget;
+  },
+): RankLineCandidatesResult {
+  const seen = new Set<string>();
+  const sanitized: string[] = [];
+  for (const raw of rawTexts) {
+    const text = sanitizeSuggestion(raw, {
+      mode: opts.mode,
+      textBeforeCursor: opts.textBeforeCursor,
+    });
+    if (!text) continue;
+    if (
+      isCopyOfExistingLine(text, opts.lyrics, {
+        mode: opts.mode,
+        linePrefix: opts.textBeforeCursor,
+        allow: opts.allow,
+      })
+    ) {
+      continue;
+    }
+    const key = text.trim().toLowerCase().replace(/\s+/g, " ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    sanitized.push(text);
+  }
+  if (sanitized.length === 0) return { candidates: [], mayNotRhyme: false };
+
+  const scored: RankedLineCandidate[] = sanitized.map((text) => {
+    const endWord = stripTrailingPunct(lastWord(text));
+    const rhyme: RankedLineCandidate["rhyme"] = opts.target.rhymeWith
+      ? rhymes(endWord, opts.target.rhymeWith, opts.target.lang)
+      : "none";
+    const syllables = countSyllables(text, opts.target.lang);
+    const syllableOk =
+      !opts.target.syllables ||
+      (syllables >= opts.target.syllables[0] &&
+        syllables <= opts.target.syllables[1]);
+    const rhymeOk = !opts.target.rhymeWith || rhyme !== "none";
+    return { text, rhyme, syllables, passes: rhymeOk && syllableOk };
+  });
+
+  const ranked = [...scored].sort((a, b) => {
+    const byRhyme = RHYME_RANK[a.rhyme] - RHYME_RANK[b.rhyme];
+    if (byRhyme !== 0) return byRhyme;
+    return (
+      syllableDistance(a.syllables, opts.target.syllables) -
+      syllableDistance(b.syllables, opts.target.syllables)
+    );
+  });
+
+  const passing = ranked.filter((c) => c.passes);
+  if (passing.length > 0) {
+    return { candidates: passing.slice(0, 3), mayNotRhyme: false };
+  }
+  return { candidates: [ranked[0]], mayNotRhyme: true };
+}
+
+function candidatesInstruction(hebrew: boolean, n: number): string {
+  return hebrew
+    ? `\nהחזר בדיוק ${n} מועמדות שונות באופן משמעותי במערך "candidates" — כל אחת שורה שלמה ועצמאית (לא ניסוחים שונים לאותו משפט), בלי לחזור על הקידומת שהוקלדה. לכל מועמדת ציין את המילה האחרונה שלה כ-"endWord", ואם ניתנה מטרת חריזה למעלה, ציין את המילה שהתכוונת להתחרז איתה כ-"intendedRhyme".`
+    : `\nReturn exactly ${n} meaningfully different candidates in the "candidates" array — each a complete, independent single line (not variations of the same wording), with no repeated typed prefix. For each, give its last word as "endWord", and if a rhyme target was given above, name the word you aimed to rhyme with as "intendedRhyme".`;
+}
+
+// buildLyricsSuggestionPrompt's system/prompt, plus the instruction asking
+// for several candidates instead of one line — used only by the structured
+// (generateObject) candidate path, so buildLyricsSuggestionPrompt itself
+// stays exactly as every existing caller (the streaming fallback, the eval
+// runner, ai-cli.ts) already expects it.
+export function buildLyricsCandidatesPrompt(
+  input: LyricsSuggestionInput,
+  n = 3,
+): { system: string; prompt: string } {
+  const { system, prompt } = buildLyricsSuggestionPrompt(input);
+  const hebrew = detectHebrewContext(input);
+  return { system: system + candidatesInstruction(hebrew, n), prompt };
+}
+
+// Null when there's nothing to cycle through (0 or 1 candidate) — the UI
+// hides the "1/3"-style indicator in that case instead of showing "1/1".
+export function candidateIndicatorLabel(
+  index: number,
+  total: number,
+): string | null {
+  if (total <= 1) return null;
+  return `${index + 1}/${total}`;
+}
+
+// Alt+]/Alt+[ cycling, wrapping at both ends. `total <= 0` can't happen for
+// a real candidate list (callers only show the indicator/allow cycling once
+// there's at least one), but returns 0 rather than NaN/dividing by zero.
+export function cycleCandidateIndex(
+  index: number,
+  total: number,
+  direction: 1 | -1,
+): number {
+  if (total <= 0) return 0;
+  return (((index + direction) % total) + total) % total;
 }
 
 // Next word wins right after a finished word (cursor follows whitespace), or

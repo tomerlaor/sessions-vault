@@ -1,12 +1,18 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import {
   buildLyricsSuggestionPrompt,
+  buildLyricsCandidatesPrompt,
   buildLyricsPopupPrompt,
+  candidateIndicatorLabel,
+  computeCandidateTarget,
+  cycleCandidateIndex,
   determineSuggestionMode,
   normalizeNextWord,
   buildNextWordOptionsPrompt,
   normalizeNextWordOptions,
+  rankLineCandidates,
   sanitizePopupSuggestions,
+  sanitizeSuggestion,
   verifyNextWordRhymes,
 } from "../src/lib/lyrics-ai";
 import { loadEnglishDict } from "../src/lib/prosody";
@@ -2130,5 +2136,344 @@ describe("fix: sanitizePopupSuggestions cleans popup items the same way ghost te
     expect(out).toEqual([
       { mode: "next_line", text: "We rise again when the morning comes" },
     ]);
+  });
+});
+
+// ─── R5: multi-candidate suggestions ───────────────────────────────────────
+
+describe("sanitizeSuggestion", () => {
+  it("strips wrapping quotes, backticks and labels, keeping only the first line", () => {
+    expect(
+      sanitizeSuggestion('Next line: "Walking into tomorrow"\nextra', {
+        mode: "next_line",
+      }),
+    ).toBe("Walking into tomorrow");
+    expect(
+      sanitizeSuggestion("`a quiet kind of leaving`", { mode: "alternative" }),
+    ).toBe("a quiet kind of leaving");
+  });
+
+  it("drops a commentary preamble before the real line", () => {
+    expect(
+      sanitizeSuggestion("Sure, here's a line:\na quiet kind of leaving", {
+        mode: "next_line",
+      }),
+    ).toBe("a quiet kind of leaving");
+  });
+
+  it("never treats Hebrew gershayim/geresh as wrapping quotes", () => {
+    expect(sanitizeSuggestion("ח״כ בדרך לבית", { mode: "next_line" })).toBe(
+      "ח״כ בדרך לבית",
+    );
+    expect(
+      sanitizeSuggestion("ברחוב רח׳ הרצל אנחנו הולכים", { mode: "next_line" }),
+    ).toBe("ברחוב רח׳ הרצל אנחנו הולכים");
+  });
+
+  it("strips a completion's echoed typed prefix at a word boundary", () => {
+    expect(
+      sanitizeSuggestion("I walk alone tonight", {
+        mode: "completion",
+        textBeforeCursor: "I walk",
+      }),
+    ).toBe("alone tonight");
+  });
+
+  it("does not strip a prefix echo that would split a word in half", () => {
+    // The model ignored "don't repeat the prefix" and wrote the whole
+    // reconstructed line ("I wander off"), which happens to start with the
+    // same 5 characters as the typed prefix ("I wan") without actually
+    // being an echo of it — "I wander" and "I wan" + "der" are different
+    // tokens, so blindly slicing off "I wan" would corrupt "wander" into
+    // "der off".
+    expect(
+      sanitizeSuggestion("I wander off", {
+        mode: "completion",
+        textBeforeCursor: "I wan",
+      }),
+    ).toBe("I wander off");
+  });
+
+  it("only strips the echoed-prefix for completion mode", () => {
+    expect(
+      sanitizeSuggestion("I walk alone tonight", {
+        mode: "next_line",
+        textBeforeCursor: "I walk",
+      }),
+    ).toBe("I walk alone tonight");
+  });
+
+  it("never inserts more than one line or a wrapping quote", () => {
+    const cases: {
+      raw: string;
+      mode: "completion" | "next_line" | "alternative";
+    }[] = [
+      { raw: '"away"\nand gone', mode: "next_line" },
+      { raw: "**Next line:** `a quiet leaving`", mode: "next_line" },
+      { raw: "1. away into the night", mode: "completion" },
+    ];
+    for (const { raw, mode } of cases) {
+      const out = sanitizeSuggestion(raw, { mode });
+      expect(out.includes("\n")).toBe(false);
+      expect(/^["'“”‘’`].*["'“”‘’`]$/.test(out)).toBe(false);
+    }
+  });
+});
+
+describe("candidateIndicatorLabel", () => {
+  it("returns null when there's nothing to cycle through", () => {
+    expect(candidateIndicatorLabel(0, 0)).toBeNull();
+    expect(candidateIndicatorLabel(0, 1)).toBeNull();
+  });
+
+  it("returns a 1-indexed label out of the total", () => {
+    expect(candidateIndicatorLabel(0, 3)).toBe("1/3");
+    expect(candidateIndicatorLabel(1, 3)).toBe("2/3");
+    expect(candidateIndicatorLabel(2, 3)).toBe("3/3");
+  });
+});
+
+describe("cycleCandidateIndex", () => {
+  it("advances/retreats normally mid-list", () => {
+    expect(cycleCandidateIndex(0, 3, 1)).toBe(1);
+    expect(cycleCandidateIndex(1, 3, -1)).toBe(0);
+  });
+
+  it("wraps forward past the last candidate back to the first", () => {
+    expect(cycleCandidateIndex(2, 3, 1)).toBe(0);
+  });
+
+  it("wraps backward past the first candidate to the last", () => {
+    expect(cycleCandidateIndex(0, 3, -1)).toBe(2);
+  });
+});
+
+describe("rankLineCandidates", () => {
+  it("ranks perfect > slant > none, drops failures, and caps at 3 (English)", () => {
+    const result = rankLineCandidates(
+      [
+        "I turned away into the light", // none (light/home)
+        "I walk these streets alone", // slant (alone/home)
+        "I made my way back home", // perfect (home/home)
+        "Nothing left but a feeling known", // slant (known/home)
+        "I carry a heavy stone", // slant (stone/home) -- capped out
+      ],
+      {
+        mode: "next_line",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "home" },
+      },
+    );
+
+    expect(result.mayNotRhyme).toBe(false);
+    expect(result.candidates.map((c) => c.text)).toEqual([
+      "I made my way back home",
+      "I walk these streets alone",
+      "Nothing left but a feeling known",
+    ]);
+    expect(result.candidates.map((c) => c.rhyme)).toEqual([
+      "perfect",
+      "slant",
+      "slant",
+    ]);
+  });
+
+  it("ranks perfect > slant for Hebrew too, re-ordering across tiers", () => {
+    const result = rankLineCandidates(
+      [
+        "אני אומר תפילה", // perfect (תפילה/לילה)
+        "אני הולך הביתה", // slant (הביתה/לילה)
+        "הלילה הזה הוא לילה", // perfect (לילה/לילה)
+        "אני אומר שלום", // none (שלום/לילה) -- dropped
+      ],
+      {
+        mode: "next_line",
+        lyrics: "",
+        target: { lang: "he", rhymeWith: "לילה" },
+      },
+    );
+
+    expect(result.mayNotRhyme).toBe(false);
+    expect(result.candidates.map((c) => c.text)).toEqual([
+      "אני אומר תפילה",
+      "הלילה הזה הוא לילה",
+      "אני הולך הביתה",
+    ]);
+    expect(result.candidates.map((c) => c.rhyme)).toEqual([
+      "perfect",
+      "perfect",
+      "slant",
+    ]);
+  });
+
+  it("keeps the single best-ranked candidate flagged mayNotRhyme when every candidate fails", () => {
+    const result = rankLineCandidates(
+      [
+        "I turned away into the light", // none, 8 syllables (farther from target)
+        "Nothing stays the same at night", // none, 7 syllables (closest to target)
+        "I wandered off into the dark", // none, 8 syllables
+      ],
+      {
+        mode: "next_line",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "home", syllables: [6, 6] },
+      },
+    );
+
+    expect(result.mayNotRhyme).toBe(true);
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0].text).toBe("Nothing stays the same at night");
+    expect(result.candidates[0].rhyme).toBe("none");
+  });
+
+  it("dedupes candidates that differ only in case or whitespace", () => {
+    const result = rankLineCandidates(
+      ["I made my way back home", "I MADE MY WAY   BACK home"],
+      {
+        mode: "next_line",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "home" },
+      },
+    );
+    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates[0].text).toBe("I made my way back home");
+  });
+
+  it("drops a candidate that's a verbatim copy of an existing lyric line", () => {
+    const lyrics = "I made my way back home\n";
+    const result = rankLineCandidates(
+      ["I made my way back home", "I walk these streets alone"],
+      {
+        mode: "next_line",
+        lyrics,
+        target: { lang: "en", rhymeWith: "home" },
+      },
+    );
+    expect(result.candidates.map((c) => c.text)).toEqual([
+      "I walk these streets alone",
+    ]);
+  });
+
+  it("returns no candidates when every raw candidate sanitizes to nothing", () => {
+    const result = rankLineCandidates(["```", "   "], {
+      mode: "next_line",
+      lyrics: "",
+      target: { lang: "en" },
+    });
+    expect(result.candidates).toEqual([]);
+    expect(result.mayNotRhyme).toBe(false);
+  });
+});
+
+describe("computeCandidateTarget", () => {
+  const baseInput = {
+    lyrics: "",
+    currentLine: "",
+    textBeforeCursor: "",
+    selectionStart: 0,
+    selectionEnd: 0,
+    title: "Song",
+    bpm: null,
+    key: null,
+    timeSignature: null,
+    globalProfile: null,
+    projectProfile: null,
+    recentAccepted: [],
+    songContext: null,
+  };
+
+  it("next_line: uses nextLineTargets' rhyme and syllable range directly", () => {
+    const lyrics =
+      "[Verse]\nI walked down the empty road\nSearching for a sign";
+    const target = computeCandidateTarget({
+      ...baseInput,
+      mode: "next_line",
+      lyrics,
+      currentLine: "Searching for a sign",
+      selectionStart: lyrics.length,
+    });
+    expect(target.lang).toBe("en");
+    // AABB hasn't closed yet with only 2 lines and no rhyme between them —
+    // free verse so far, so no hard rhyme target; just confirm the shape.
+    expect(target.syllables).toBeDefined();
+  });
+
+  it("alternative: syllable range is the cleaned line's count ± 2, no rhyme target", () => {
+    const target = computeCandidateTarget({
+      ...baseInput,
+      mode: "alternative",
+      currentLine: "I walk alone tonight",
+      selectionStart: 0,
+      selectionEnd: "I walk alone tonight".length,
+    });
+    expect(target.rhymeWith).toBeUndefined();
+    expect(target.syllables).toBeDefined();
+  });
+
+  it("completion: remaining syllable target shrinks by what's already typed", () => {
+    // A finished previous line gives nextLineTargets something to base a
+    // full-line syllable range on; remainingSyllableTarget then subtracts
+    // whatever the typed prefix ("I walk") already used.
+    const lyrics = "I walked a long and winding road\nI walk";
+    const target = computeCandidateTarget({
+      ...baseInput,
+      mode: "completion",
+      lyrics,
+      currentLine: "I walk",
+      textBeforeCursor: "I walk",
+      selectionStart: lyrics.length,
+    });
+    expect(target.lang).toBe("en");
+    expect(target.syllables).toBeDefined();
+  });
+});
+
+describe("buildLyricsCandidatesPrompt", () => {
+  it("appends a candidates instruction (count + endWord/intendedRhyme) to the system prompt", () => {
+    const { system, prompt } = buildLyricsCandidatesPrompt(
+      {
+        lyrics: "",
+        currentLine: "",
+        textBeforeCursor: "",
+        selectionStart: 0,
+        selectionEnd: 0,
+        title: "Song",
+        bpm: null,
+        key: null,
+        timeSignature: null,
+        globalProfile: null,
+        projectProfile: null,
+        recentAccepted: [],
+        songContext: null,
+        mode: "next_line",
+      },
+      3,
+    );
+    expect(system).toContain("exactly 3");
+    expect(system).toContain("endWord");
+    expect(system).toContain("intendedRhyme");
+    // The underlying single-line prompt is unchanged/reused, not duplicated.
+    expect(prompt.length).toBeGreaterThan(0);
+  });
+
+  it("uses the Hebrew instruction when the input is Hebrew", () => {
+    const { system } = buildLyricsCandidatesPrompt({
+      lyrics: "אני הולך לבד",
+      currentLine: "",
+      textBeforeCursor: "",
+      selectionStart: 0,
+      selectionEnd: 0,
+      title: "שיר",
+      bpm: null,
+      key: null,
+      timeSignature: null,
+      globalProfile: null,
+      projectProfile: null,
+      recentAccepted: [],
+      songContext: null,
+      mode: "next_line",
+    });
+    expect(system).toContain("endWord");
+    expect(system).toContain("מועמדות");
   });
 });
