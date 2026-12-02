@@ -19,7 +19,7 @@ import {
 } from "../src/lib/ai-trace/sqlite-store";
 import { runMigrations, ensureMeta } from "../src/db/trace-client";
 import type { TraceDb } from "../src/db/trace-client";
-import type { SpanRecord } from "../src/lib/ai-trace/types";
+import type { OutcomeRecord, SpanRecord } from "../src/lib/ai-trace/types";
 
 // node:sqlite is built into Node >= 22.5. Load it lazily so this file is
 // skipped (not a failing import) on older Node versions.
@@ -107,6 +107,22 @@ function makeSpan(id: string, startedAt = Date.now()): SpanRecord {
     cacheHit: false,
     attempts: 1,
     status: "ok",
+  };
+}
+
+function makeOutcome(
+  suggestionId: string,
+  overrides: Partial<OutcomeRecord> = {},
+): OutcomeRecord {
+  return {
+    suggestionId,
+    spanId: "span-1",
+    candidateIndex: 0,
+    outcome: "rejected",
+    tag: null,
+    decidedAt: Date.now(),
+    latencyToDecisionMs: 500,
+    ...overrides,
   };
 }
 
@@ -342,6 +358,134 @@ describe.skipIf(!DatabaseSync)(
       );
       expect(remainingAttempts.map((r) => r.span_id)).toEqual([
         "buffered-not-yet-flushed",
+      ]);
+    });
+
+    it("(e) writeOutcome upserts: a later write for the same suggestion_id lands as an UPDATE of the same row, not a second row (T3, #91)", async () => {
+      await setup();
+      const store = new SqliteTraceStore(async () => db);
+      stores.push(store);
+      await store.prune();
+
+      store.writeOutcome(
+        makeOutcome("span-1:0", { outcome: "rejected", tag: null }),
+      );
+      await store.flush();
+      store.writeOutcome(
+        makeOutcome("span-1:0", { outcome: "rejected", tag: "too_cheesy" }),
+      );
+      await store.flush();
+
+      const rows = await db.select<
+        { suggestion_id: string; outcome: string; tag: string | null }[]
+      >(`SELECT suggestion_id, outcome, tag FROM ai_outcomes`, []);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toEqual({
+        suggestion_id: "span-1:0",
+        outcome: "rejected",
+        tag: "too_cheesy",
+      });
+    });
+
+    it("(f) clearAll deletes every ai_outcomes row alongside spans/attempts", async () => {
+      await setup();
+      const store = new SqliteTraceStore(async () => db);
+      stores.push(store);
+      await store.prune();
+
+      store.writeOutcome(makeOutcome("span-1:0"));
+      await store.flush();
+      expect(
+        (await db.select<unknown[]>(`SELECT * FROM ai_outcomes`, [])).length,
+      ).toBeGreaterThan(0);
+
+      const result = await store.clearAll();
+
+      expect(result.ok).toBe(true);
+      const outcomeRows = await db.select<unknown[]>(
+        `SELECT * FROM ai_outcomes`,
+        [],
+      );
+      expect(outcomeRows).toHaveLength(0);
+    });
+
+    it("(g) prune cascades to ai_outcomes the same way it cascades to ai_attempts — an outcome whose span is past retention is deleted, one whose span is fresh (or whose span was never flushed) survives", async () => {
+      await setup();
+      const store = new SqliteTraceStore(async () => db);
+      stores.push(store);
+
+      const oldCutoff = Date.now() - (RETENTION_DAYS + 1) * 24 * 60 * 60 * 1000;
+      await db.execute(
+        `INSERT INTO ai_spans (span_id, trace_id, started_at, feature, operation, provider, locality, request_model, cache_hit, attempts, status)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          "old-1",
+          "old-1",
+          oldCutoff,
+          "lyrics",
+          "op",
+          "openai",
+          "cloud",
+          "m",
+          0,
+          1,
+          "ok",
+        ],
+      );
+      await db.execute(
+        `INSERT INTO ai_spans (span_id, trace_id, started_at, feature, operation, provider, locality, request_model, cache_hit, attempts, status)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          "fresh-1",
+          "fresh-1",
+          Date.now(),
+          "lyrics",
+          "op",
+          "openai",
+          "cloud",
+          "m",
+          0,
+          1,
+          "ok",
+        ],
+      );
+      await db.execute(
+        `INSERT INTO ai_outcomes (suggestion_id, span_id, candidate_index, outcome, tag, decided_at, latency_to_decision_ms)
+       VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+        [
+          "old-1:0",
+          "old-1",
+          0,
+          "rejected",
+          null,
+          oldCutoff,
+          100,
+          "fresh-1:0",
+          "fresh-1",
+          0,
+          "accepted",
+          null,
+          Date.now(),
+          50,
+          "buffered-not-yet-flushed:0",
+          "buffered-not-yet-flushed",
+          0,
+          "dismissed",
+          null,
+          Date.now(),
+          10,
+        ],
+      );
+
+      await store.prune();
+
+      const remaining = await db.select<{ suggestion_id: string }[]>(
+        `SELECT suggestion_id FROM ai_outcomes ORDER BY suggestion_id`,
+        [],
+      );
+      expect(remaining.map((r) => r.suggestion_id)).toEqual([
+        "buffered-not-yet-flushed:0",
+        "fresh-1:0",
       ]);
     });
   },

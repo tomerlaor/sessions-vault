@@ -18,7 +18,11 @@ export async function checkpointDb(): Promise<void> {
   await raw.execute(`PRAGMA wal_checkpoint(TRUNCATE)`, []);
 }
 
-async function runMigrations(raw: Database): Promise<void> {
+// Exported for tests only (mirrors db/trace-client.ts's runMigrations
+// export) — lets tests/db-client-lyric-span.test.ts exercise the guarded
+// ALTER TABLE statements against a hand-rolled fake instead of a real
+// @tauri-apps/plugin-sql Database.
+export async function runMigrations(raw: Database): Promise<void> {
   // Recover any WAL data left uncommitted by a previous unclean shutdown
   await raw.execute(`PRAGMA wal_checkpoint(FULL)`, []);
   // Checkpoint every 50 pages instead of the default 1000, reducing data at risk
@@ -200,6 +204,15 @@ async function runMigrations(raw: Database): Promise<void> {
   )`,
     [],
   );
+
+  // T3 (#91): links a style event to the ai_spans row (ai-traces.db) that
+  // produced its suggestion, when tracing was on at the time.
+  try {
+    await raw.execute(
+      `ALTER TABLE lyric_style_events ADD COLUMN span_id TEXT`,
+      [],
+    );
+  } catch {}
 
   await raw.execute(
     `CREATE TABLE IF NOT EXISTS lyric_style_profile (

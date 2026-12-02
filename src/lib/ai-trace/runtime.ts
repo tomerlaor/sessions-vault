@@ -12,7 +12,7 @@ import {
   rotateInstallSalt,
 } from "../../db/trace-client";
 import { SqliteTraceStore } from "./sqlite-store";
-import type { TraceStore } from "./types";
+import type { OutcomeRecord, TraceStore } from "./types";
 
 let _store: SqliteTraceStore | null = null;
 // Set the moment anything actually needs the store — the constructor's own
@@ -64,6 +64,25 @@ export async function getActiveTraceStore(): Promise<{
     // tracing is strictly best-effort. Fall back to "no store", identical
     // to the opted-out path above.
     return {};
+  }
+}
+
+// Best-effort outcome write for a displayed suggestion's eventual accept/
+// reject/dismiss/supersede/expire (tracing T3, #91). Mirrors safeWrite()
+// in ./index: fetches whatever store is currently active (the same opt-in
+// gate every span write goes through — nothing is fetched, let alone
+// written, while "Keep AI activity log" is off) and checks isActive()
+// right before writing, since a decision can land long after the request
+// that displayed the suggestion. Never throws — a tracing failure must
+// never surface in the lyrics overlay's UI.
+export async function recordAiOutcome(outcome: OutcomeRecord): Promise<void> {
+  try {
+    const { store } = await getActiveTraceStore();
+    if (!store?.writeOutcome) return;
+    if (store.isActive && !store.isActive()) return;
+    await store.writeOutcome(outcome);
+  } catch {
+    // best-effort only
   }
 }
 

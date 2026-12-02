@@ -29,8 +29,10 @@ import {
   getAiActivityLogCount,
   setKeepAiActivityLog,
   pruneAiActivityLogIfEnabled,
+  recordAiOutcome,
   resetTraceRuntimeForTests,
 } from "../src/lib/ai-trace/runtime";
+import type { OutcomeRecord } from "../src/lib/ai-trace/types";
 
 function makeFakeDb(selectResult: unknown[] = []) {
   const calls: { sql: string; params: unknown[] }[] = [];
@@ -252,6 +254,52 @@ describe("getAiActivityLogCount", () => {
     getTraceDbMock.mockResolvedValue(db);
 
     expect(await getAiActivityLogCount()).toBe(7);
+  });
+});
+
+describe("recordAiOutcome (T3, #91)", () => {
+  function makeOutcome(suggestionId: string): OutcomeRecord {
+    return {
+      suggestionId,
+      spanId: "span-1",
+      candidateIndex: 0,
+      outcome: "accepted",
+      tag: null,
+      decidedAt: Date.now(),
+      latencyToDecisionMs: 500,
+    };
+  }
+
+  it("writes nothing while the activity log is off (the opt-in gate)", async () => {
+    getAiActivityConfigMock.mockResolvedValue({ keepAiActivityLog: false });
+
+    await recordAiOutcome(makeOutcome("span-1:0"));
+
+    expect(getTraceDbMock).not.toHaveBeenCalled();
+  });
+
+  it("writes through the active store once the setting is on", async () => {
+    getAiActivityConfigMock.mockResolvedValue({ keepAiActivityLog: true });
+    const { db, calls } = makeFakeDb();
+    getTraceDbMock.mockResolvedValue(db);
+    getInstallSaltMock.mockResolvedValue("salt");
+
+    await recordAiOutcome(makeOutcome("span-1:0"));
+    // writeOutcome only buffers — force it to disk the same way a span
+    // write would eventually get flushed.
+    const { store } = await getActiveTraceStore();
+    await store?.flush();
+
+    expect(calls.some((c) => c.sql.includes("INSERT INTO ai_outcomes"))).toBe(
+      true,
+    );
+  });
+
+  it("never throws when the settings read fails", async () => {
+    getAiActivityConfigMock.mockRejectedValue(new Error("db locked"));
+    await expect(
+      recordAiOutcome(makeOutcome("span-1:0")),
+    ).resolves.toBeUndefined();
   });
 });
 

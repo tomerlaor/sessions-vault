@@ -48,6 +48,9 @@ export async function logStyleEvent(event: {
   mode: LyricSuggestionMode;
   accepted: boolean;
   tag: LyricRejectionTag | null;
+  // The ai_spans row that produced this suggestion, or null when tracing
+  // was off (or had no span id) at the time (T3, #91).
+  spanId: string | null;
 }): Promise<string> {
   const db = await getDb();
   const id = nanoid();
@@ -58,6 +61,7 @@ export async function logStyleEvent(event: {
     mode: event.mode,
     accepted: event.accepted ? 1 : 0,
     tag: event.tag ?? null,
+    spanId: event.spanId,
     createdAt: Math.floor(Date.now() / 1000),
   });
   return id;
