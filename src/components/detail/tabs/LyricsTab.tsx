@@ -546,6 +546,18 @@ function LyricsTab(
                     overlayRef.current.acceptSuggestion();
                     return;
                   }
+                } else if (
+                  e.altKey &&
+                  (e.key === "]" || e.key === "[") &&
+                  overlayRef.current?.hasSuggestion()
+                ) {
+                  // R5: Alt+]/Alt+[ cycle through the current suggestion's
+                  // candidates — must not fall through to the dismiss
+                  // branch below, which otherwise treats any non-Tab key
+                  // as "the writer moved on, drop the suggestion".
+                  e.preventDefault();
+                  if (e.key === "]") overlayRef.current.cycleNextCandidate();
+                  else overlayRef.current.cyclePrevCandidate();
                 } else {
                   overlayRef.current?.dismissSuggestion();
                 }
