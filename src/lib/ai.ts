@@ -8,7 +8,12 @@ import type { LanguageModelUsage } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { z } from "zod";
-import type { AIConfig, AIFeature, Instrument } from "../types";
+import type {
+  AIConfig,
+  AIFeature,
+  Instrument,
+  LyricSuggestionMode,
+} from "../types";
 import {
   OPENROUTER_BASE_URL,
   openRouterDataCollection,
@@ -562,6 +567,30 @@ async function rankByDecisions<T extends { text: string }>(
 // cap, not an open-ended completion.
 export const NEXT_WORD_MAX_OUTPUT_TOKENS = 120;
 
+// R5: completion/next_line/alternative now ask for up to 5 (typically 3)
+// short lines in one structured call instead of one streamed 80-token line.
+// 3x the old single-line cap, plus room for the schema's endWord/
+// intendedRhyme fields and the JSON envelope itself.
+export const LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS = 260;
+
+export const lyricsCandidateItemSchema = z.object({
+  text: z.string(),
+  endWord: z.string(),
+  intendedRhyme: z.string().optional(),
+});
+
+// R5: the structured shape every line-level mode (completion, next_line,
+// alternative) asks for — see src/lib/lyrics-ai.ts's buildLyricsCandidatesPrompt
+// for the instruction text and rankLineCandidates for how the candidates are
+// validated/ranked once they're back. The model's own endWord/intendedRhyme
+// are never trusted for validation — they only help the model reason, same
+// as next_word's kind="rhyme" tag (see verifyNextWordRhymes).
+export const lyricsCandidatesSchema = z.object({
+  candidates: z.array(lyricsCandidateItemSchema).min(1).max(5),
+});
+
+export type LyricsCandidatesObject = z.infer<typeof lyricsCandidatesSchema>;
+
 const JSON_ONLY_INSTRUCTION =
   "Return only a single JSON object that matches the required schema. No markdown fences and no commentary.";
 
@@ -893,6 +922,96 @@ async function generateOneLyricCandidate(
   return { text: result.text.trim(), usage: result.usage };
 }
 
+// Shared "generate, then decide" core for the decisions-model path: fans
+// out `lyricsCandidateCount` candidates to the generator model and has the
+// decisions model rank them. Two callers build on this with different
+// output shapes — streamLyricsSuggestionViaDecisions (below) yields only
+// the winner for backward compatibility with the streaming contract;
+// generateLyricsLineCandidatesViaDecisions (R5) returns the whole ranked
+// list so the caller can validate/re-rank locally and keep more than one.
+// Throws (rather than returning an empty result) when every candidate
+// generation failed, so both callers' existing abort/error handling stays
+// unchanged.
+async function generateDecisionsCandidateTexts(
+  cfg: AIConfig,
+  system: string,
+  prompt: string,
+  signal: AbortSignal | undefined,
+  trace: TraceContext,
+): Promise<{
+  unranked: string[];
+  ranked: string[];
+  generator: LyricsGeneratorStageMetrics;
+  genUsage: LanguageModelUsage;
+  ranker?: LyricsRankerStageMetrics;
+}> {
+  const generatorCfg = buildGeneratorConfig(cfg);
+  const count = clampCandidateCount(cfg.lyricsCandidateCount);
+  const t0 = Date.now();
+
+  const settled = await Promise.allSettled(
+    Array.from({ length: count }, () =>
+      generateOneLyricCandidate(generatorCfg, system, prompt, signal, trace),
+    ),
+  );
+  const fulfilled = settled.filter(
+    (r): r is PromiseFulfilledResult<CandidateResult> =>
+      r.status === "fulfilled",
+  );
+  if (fulfilled.length === 0) {
+    const firstRejected = settled.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    throw firstRejected
+      ? firstRejected.reason
+      : new Error("All candidate generations failed");
+  }
+
+  const generatorMs = Date.now() - t0;
+  const genUsage = fulfilled.reduce(
+    (acc, r) => addUsage(acc, r.value.usage),
+    emptyUsage(),
+  );
+  if (shouldLogAI()) {
+    logAI("lyrics candidates (generator stage)", {
+      model: generatorCfg.model,
+      system,
+      prompt,
+      usage: genUsage,
+      durationMs: generatorMs,
+    });
+  }
+
+  const unranked = fulfilled
+    .map((r) => r.value.text)
+    .filter((t) => t.length > 0);
+  const generator: LyricsGeneratorStageMetrics = {
+    durationMs: generatorMs,
+    usage: genUsage,
+    model: generatorCfg.model,
+    count,
+  };
+  if (unranked.length === 0) {
+    return { unranked, ranked: [], generator, genUsage };
+  }
+
+  const unrankedItems = unranked.map((text) => ({ text }));
+  const { items: rankedItems, ranker } = await rankByDecisions(
+    cfg,
+    system,
+    prompt,
+    unrankedItems,
+    signal,
+  );
+  return {
+    unranked,
+    ranked: rankedItems.map((it) => it.text),
+    generator,
+    genUsage,
+    ranker,
+  };
+}
+
 // Decisions variant of streamLyricsSuggestion: generates
 // `lyricsCandidateCount` candidates in parallel with the generator model,
 // has the decisions model rank them, and yields only the winner once (no
@@ -906,65 +1025,21 @@ async function* streamLyricsSuggestionViaDecisions(
   trace: TraceContext,
 ): AsyncGenerator<string> {
   try {
-    const generatorCfg = buildGeneratorConfig(cfg);
-    const count = clampCandidateCount(cfg.lyricsCandidateCount);
     const t0 = Date.now();
+    const { unranked, ranked, generator, genUsage, ranker } =
+      await generateDecisionsCandidateTexts(cfg, system, prompt, signal, trace);
 
-    const settled = await Promise.allSettled(
-      Array.from({ length: count }, () =>
-        generateOneLyricCandidate(generatorCfg, system, prompt, signal, trace),
-      ),
-    );
-    const fulfilled = settled.filter(
-      (r): r is PromiseFulfilledResult<CandidateResult> =>
-        r.status === "fulfilled",
-    );
-    if (fulfilled.length === 0) {
-      const firstRejected = settled.find(
-        (r): r is PromiseRejectedResult => r.status === "rejected",
-      );
-      throw firstRejected
-        ? firstRejected.reason
-        : new Error("All candidate generations failed");
-    }
-
-    const generatorMs = Date.now() - t0;
-    const genUsage = fulfilled.reduce(
-      (acc, r) => addUsage(acc, r.value.usage),
-      emptyUsage(),
-    );
-    if (shouldLogAI()) {
-      logAI("streamLyricsSuggestion (generator stage)", {
-        model: generatorCfg.model,
-        system,
-        prompt,
-        usage: genUsage,
-        durationMs: generatorMs,
-      });
-    }
-
-    const candidates = fulfilled
-      .map((r) => r.value.text)
-      .filter((t) => t.length > 0);
-    if (candidates.length === 0) {
+    if (unranked.length === 0) {
       trace.span.durationMs = Date.now() - t0;
       onMetrics?.({ ttftMs: null, totalMs: Date.now() - t0, usage: genUsage });
       return;
     }
 
-    const unrankedItems = candidates.map((text) => ({ text }));
-    const { items: ranked, ranker } = await rankByDecisions(
-      cfg,
-      system,
-      prompt,
-      unrankedItems,
-      signal,
-    );
-    const picked = ranked[0] ?? unrankedItems[0];
-    const pickedIndex = picked ? unrankedItems.indexOf(picked) : 0;
+    const picked = ranked[0] ?? unranked[0];
+    const pickedIndex = Math.max(0, unranked.indexOf(picked));
     trace.span.durationMs = Date.now() - t0;
-    trace.span.outputChars = (picked?.text ?? candidates[0]).length;
-    yield picked?.text ?? candidates[0];
+    trace.span.outputChars = picked.length;
+    yield picked;
 
     if (onMetrics) {
       const totalMs = Date.now() - t0;
@@ -977,15 +1052,10 @@ async function* streamLyricsSuggestionViaDecisions(
         ttftMs: totalMs,
         totalMs,
         usage,
-        generator: {
-          durationMs: generatorMs,
-          usage: genUsage,
-          model: generatorCfg.model,
-          count,
-        },
+        generator,
         ranker,
-        unrankedCandidates: candidates,
-        pickedIndex: pickedIndex < 0 ? 0 : pickedIndex,
+        unrankedCandidates: unranked,
+        pickedIndex,
       });
     }
   } catch (err) {
@@ -1062,6 +1132,151 @@ export async function* streamLyricsSuggestion(
       ]);
       onMetrics({ ttftMs, totalMs: Date.now() - t0, usage, finishReason });
     }
+  } catch (err) {
+    finalizeTraceError(trace, err);
+    throw err;
+  }
+}
+
+// R5: completion/next_line/alternative now ask for several candidates in a
+// single call instead of one streamed line. endWord/intendedRhyme are
+// whatever the model self-reported (or absent, on the decisions path, which
+// never generates structured JSON) — callers validate/re-rank with the
+// local prosody engine (src/lib/lyrics-ai.ts's rankLineCandidates) rather
+// than trusting either field.
+export interface LyricsLineCandidate {
+  text: string;
+  endWord?: string;
+  intendedRhyme?: string;
+}
+
+export interface LyricsLineCandidatesResult {
+  candidates: LyricsLineCandidate[];
+  usage?: LanguageModelUsage;
+  finishReason?: string;
+  generator?: LyricsGeneratorStageMetrics;
+  ranker?: LyricsRankerStageMetrics;
+}
+
+// Decisions variant: reuses the exact same "generate N, rank them" pipeline
+// as streamLyricsSuggestionViaDecisions, but returns the whole ranked list
+// (capped by the generator's own candidate count, typically 4) instead of
+// just the winner — no second generation pass. The caller
+// (generateLyricsLineCandidates) and, beyond it, rankLineCandidates decide
+// how many of these survive sanitizing/validation and are actually shown.
+async function generateLyricsLineCandidatesViaDecisions(
+  cfg: AIConfig,
+  system: string,
+  prompt: string,
+  signal: AbortSignal | undefined,
+  onMetrics: ((metrics: LyricsCallMetrics) => void) | undefined,
+  trace: TraceContext,
+): Promise<LyricsLineCandidatesResult> {
+  const t0 = Date.now();
+  const { unranked, ranked, generator, genUsage, ranker } =
+    await generateDecisionsCandidateTexts(cfg, system, prompt, signal, trace);
+  const totalMs = Date.now() - t0;
+  trace.span.durationMs = totalMs;
+  trace.span.candidates = unranked.length;
+  trace.span.outputChars = JSON.stringify(ranked).length;
+
+  const usage = ranker
+    ? addUsage(genUsage, decisionsUsageAsLanguageModelUsage(ranker.usage))
+    : genUsage;
+  onMetrics?.({
+    ttftMs: totalMs,
+    totalMs,
+    usage,
+    generator,
+    ranker,
+    unrankedCandidates: unranked,
+    pickedIndex: 0,
+  });
+
+  const texts = ranked.length > 0 ? ranked : unranked;
+  return {
+    candidates: texts.map((text) => ({ text })),
+    usage,
+    generator,
+    ranker,
+  };
+}
+
+// Standard (non-decisions) variant: exactly one generateObject call against
+// lyricsCandidatesSchema — not 3 sequential streams — asking for several
+// meaningfully different one-line candidates at once.
+export async function generateLyricsLineCandidates(
+  cfg: AIConfig,
+  system: string,
+  prompt: string,
+  signal?: AbortSignal,
+  onMetrics?: (metrics: LyricsCallMetrics) => void,
+  options?: { trace?: TraceContext },
+): Promise<LyricsLineCandidatesResult> {
+  const trace = resolveTrace(options?.trace, { operation: "line_candidates" });
+  await annotateTrace(trace, {
+    system,
+    prompt,
+    params: {
+      maxOutputTokens: LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS,
+      maxRetries: 0,
+      schema: "lyricsCandidates",
+    },
+  });
+
+  if (cfg.provider === "openrouter" && (await isLyricsModelDecisions(cfg))) {
+    try {
+      return await generateLyricsLineCandidatesViaDecisions(
+        cfg,
+        system,
+        prompt,
+        signal,
+        onMetrics,
+        trace,
+      );
+    } catch (err) {
+      finalizeTraceError(trace, err);
+      throw err;
+    }
+  }
+
+  try {
+    const provider = buildProvider(cfg, trace, { applyLyricsReasoning: true });
+    const t0 = Date.now();
+    const result = await generateObjectLenient({
+      provider,
+      schema: lyricsCandidatesSchema,
+      system,
+      prompt,
+      maxOutputTokens: LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS,
+      maxRetries: 0,
+      signal,
+    });
+    const durationMs = Date.now() - t0;
+    trace.span.durationMs = durationMs;
+    trace.span.candidates = result.object.candidates.length;
+    trace.span.outputChars = JSON.stringify(result.object).length;
+    logAI("generateLyricsLineCandidates", {
+      model: cfg.model || cfg.provider,
+      system,
+      prompt,
+      usage: result.usage,
+      finishReason: result.finishReason,
+      servedBy: result.response?.modelId,
+      text: JSON.stringify(result.object),
+      durationMs,
+    });
+    onMetrics?.({
+      ttftMs: durationMs,
+      totalMs: durationMs,
+      usage: result.usage,
+      finishReason: result.finishReason,
+    });
+    return {
+      candidates: result.object.candidates,
+      usage: result.usage,
+      finishReason: result.finishReason,
+    };
   } catch (err) {
     finalizeTraceError(trace, err);
     throw err;
@@ -1219,10 +1434,17 @@ export async function generateNextWordOptions(
   }
 }
 
+const ALL_LYRIC_MODES: [LyricSuggestionMode, ...LyricSuggestionMode[]] = [
+  "completion",
+  "alternative",
+  "next_line",
+  "next_word",
+];
+
 export const popupSuggestionsSchema = z.object({
   suggestions: z.array(
     z.object({
-      mode: z.enum(["completion", "alternative", "next_line", "next_word"]),
+      mode: z.enum(ALL_LYRIC_MODES),
       text: z.string(),
     }),
   ),
@@ -1230,10 +1452,36 @@ export const popupSuggestionsSchema = z.object({
 
 export type PopupSuggestions = z.infer<typeof popupSuggestionsSchema>;
 
+// R5: the popup's schema is built from the modes the writer actually has
+// enabled, so a model can't hand back (and the UI can't show) a
+// "completion" suggestion when only next_line/alternative are on. Falls
+// back to every mode when `enabledModes` is empty — buildLyricsPopupPrompt
+// is never called with an empty list in practice (determineSuggestionMode
+// returns null first), but an empty z.enum() is invalid, so this keeps the
+// schema always constructible.
+export function buildPopupSuggestionsSchema(
+  enabledModes: LyricSuggestionMode[],
+) {
+  const modes = enabledModes.length > 0 ? enabledModes : ALL_LYRIC_MODES;
+  const [first, ...rest] = modes as [
+    LyricSuggestionMode,
+    ...LyricSuggestionMode[],
+  ];
+  return z.object({
+    suggestions: z.array(
+      z.object({
+        mode: z.enum([first, ...rest]),
+        text: z.string(),
+      }),
+    ),
+  });
+}
+
 async function generatePopupSuggestionsViaDecisions(
   cfg: AIConfig,
   system: string,
   prompt: string,
+  enabledModes: LyricSuggestionMode[] | undefined,
   signal: AbortSignal | undefined,
   trace: TraceContext,
 ): Promise<PopupSuggestions> {
@@ -1245,7 +1493,7 @@ async function generatePopupSuggestionsViaDecisions(
     });
     const result = await generateObjectLenient({
       provider,
-      schema: popupSuggestionsSchema,
+      schema: buildPopupSuggestionsSchema(enabledModes ?? []),
       system,
       prompt,
       maxOutputTokens: 300,
@@ -1284,6 +1532,7 @@ export async function generatePopupSuggestions(
   cfg: AIConfig,
   system: string,
   prompt: string,
+  enabledModes?: LyricSuggestionMode[],
   signal?: AbortSignal,
   options?: { trace?: TraceContext },
 ): Promise<PopupSuggestions> {
@@ -1299,6 +1548,7 @@ export async function generatePopupSuggestions(
       cfg,
       system,
       prompt,
+      enabledModes,
       signal,
       trace,
     );
@@ -1308,7 +1558,7 @@ export async function generatePopupSuggestions(
     const t0 = Date.now();
     const result = await generateObjectLenient({
       provider,
-      schema: popupSuggestionsSchema,
+      schema: buildPopupSuggestionsSchema(enabledModes ?? []),
       system,
       prompt,
       maxOutputTokens: 300,
