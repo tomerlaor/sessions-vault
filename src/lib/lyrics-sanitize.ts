@@ -42,16 +42,22 @@ const HEADER_LINE_RE = /^\s*(?:\[[^\]]*]|#{1,6}\s+\S.*)\s*$/;
 // (e.g. "```" or "```text").
 const FENCE_LINE_RE = /^\s*```/;
 
-// Wrapping quote pairs worth stripping: straight/curly double quotes and the
-// two Hebrew double-quote conventions (low-high „…” and gershayim ״…״).
-// Deliberately excludes ' and ' — those are overwhelmingly apostrophes in
-// real lyrics ("'Cause I'm leavin'", "'s gone", " 'til"), not wrapping
-// quotes, and stripping them corrupts the line.
+// Wrapping quote pairs worth stripping: straight/curly double quotes, the
+// two Hebrew double-quote conventions (low-high „…” and gershayim ״…״), and
+// a markdown backtick-wrapped line (`like this`). Deliberately excludes '
+// and ' — those are overwhelmingly apostrophes in real lyrics ("'Cause I'm
+// leavin'", "'s gone", " 'til"), not wrapping quotes, and stripping them
+// corrupts the line. Also deliberately excludes the single Hebrew geresh (׳)
+// and gershayim (״) used INSIDE a word (acronyms, abbreviations) — those are
+// only stripped here when they sit as the first/last character of the whole
+// line wrapping everything else, same as any other quote pair; a lone geresh
+// mid-word never matches this first/last-char check.
 const QUOTE_PAIRS: readonly [string, string][] = [
   ['"', '"'],
   ["“", "”"], // “ ”
   ["„", "”"], // „ ”
   ["״", "״"], // ״ ... ״
+  ["`", "`"], // `...`
 ];
 
 function stripWrappingQuotes(s: string): string {
