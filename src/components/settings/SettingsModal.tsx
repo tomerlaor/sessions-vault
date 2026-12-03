@@ -1248,10 +1248,12 @@ export default function SettingsModal({ onClose }: Props) {
               Saves a local record of each AI request: when it ran and how long
               it took, which feature, song, provider and model, token counts and
               estimated cost, and whether it succeeded (with a short error note
-              if not). It never stores the text of your lyrics, tabs, chats or
-              prompts. Stays on this Mac, in the app&apos;s config folder
-              (ai-traces.db), and is never included in backups. Turning this off
-              deletes the existing log. Off by default.
+              if not). If a suggestion was shown, it also records whether you
+              accepted, rejected or dismissed it, any feedback tag you chose,
+              and how long that took. It never stores the text of your lyrics,
+              tabs, chats or prompts. Stays on this Mac, in the app&apos;s
+              config folder (ai-traces.db), and is never included in backups.
+              Turning this off deletes the existing log. Off by default.
             </Hint>
             {aiActivityCfg.keepAiActivityLog && (
               <button
