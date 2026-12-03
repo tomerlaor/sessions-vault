@@ -1,7 +1,7 @@
 # Rust
 target/
 **/*.rs.bk
-Cargo.lock
+# src-tauri/Cargo.lock is tracked so CI and release builds are reproducible.
 
 # Tauri
 src-tauri/target/

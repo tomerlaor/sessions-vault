@@ -19,9 +19,17 @@
 * Add a local AI activity log and instrument all LLM call sites (tracing T1/T2, #89, #90, #99, #118).
 * Add an offline eval harness for the lyrics helper (#76, #85).
 
+### Build
+
+* Track `src-tauri/Cargo.lock`, set the crate MSRV to Rust 1.90, and run CI and release builds with `--locked` so dependency resolution stays reproducible and cannot pull crates that need a newer rustc.
+
 ### Bug Fixes
 
 * Existing users will be asked for AI cloud consent once more, because consent is now tied to the current provider (lyrics helper and Tab Agent).
+* Show the rhyme badge only when the rhyme checker confirms a match, and badge Hebrew next-word options only on a perfect rhyme (#128, #131).
+* Only exclude identical full lines, not just a shared end word, from closing an AABB couplet (#129).
+* Drop commentary and preamble lines from lyrics suggestions, including a mid-line preamble, and tighten the second-signal pattern (R6 fix, #130).
+* Disable quick-xml duplicate-attribute checks that made large Ableton parses hang, and keep the first value when an attribute is repeated (#134).
 * Fix the AABB rhyme target's last-line bias to respect couplet parity, add a position-based soft rhyme target for next_word when the scheme is still ambiguous, and add a `formatRaw` diagnostic plus a prompt-version bump (R6, #79 review follow-up).
 * Smooth streaming ghost text by live-sanitizing a leading label/numbering/quote/fence/header so it stops flashing raw formatting before the full reply lands.
 * Finish more of #79: the completion prompt is punctuation-aware, completions no longer repeat text already after the cursor, and a headerless draft infers its line position from blank-line-separated stanzas.
