@@ -12,11 +12,6 @@ jobs:
   rust:
     name: Rust — fmt, clippy & test
     runs-on: ubuntu-latest
-    # Cargo.lock is gitignored, so CI resolves from crates.io on each run.
-    # Since late Nov 2026, latest tauri/sqlx/gtk crates require rustc 1.92+,
-    # which fails the 1.90 toolchain. Prefer 1.90-compatible versions.
-    env:
-      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
     steps:
       - uses: actions/checkout@v4
 
