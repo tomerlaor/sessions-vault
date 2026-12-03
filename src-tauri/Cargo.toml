@@ -33,7 +33,7 @@ sha2 = "0.10"
 hex = "0.4"
 walkdir = "2"
 zip = "2"
-reqwest = { version = "0.12", features = ["json", "blocking"] }
+reqwest = { version = "0.13", features = ["json", "blocking"] }
 tiny_http = "0.12"
 rand = "0.8"
 base64 = "0.22"
