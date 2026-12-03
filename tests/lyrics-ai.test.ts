@@ -3,10 +3,15 @@ import {
   buildLyricsSuggestionPrompt,
   buildLyricsCandidatesPrompt,
   buildLyricsPopupPrompt,
+  candidateAnnouncement,
   candidateIndicatorLabel,
   computeCandidateTarget,
   cycleCandidateIndex,
+  cycleShortcutLabel,
   determineSuggestionMode,
+  isModifierOnlyKey,
+  lineFitHint,
+  lyricsCycleDirection,
   normalizeNextWord,
   buildNextWordOptionsPrompt,
   normalizeNextWordOptions,
@@ -2248,6 +2253,162 @@ describe("cycleCandidateIndex", () => {
   });
 });
 
+describe("isModifierOnlyKey", () => {
+  it("is true for every modifier key by itself", () => {
+    expect(isModifierOnlyKey("Alt")).toBe(true);
+    expect(isModifierOnlyKey("AltGraph")).toBe(true);
+    expect(isModifierOnlyKey("Shift")).toBe(true);
+    expect(isModifierOnlyKey("Control")).toBe(true);
+    expect(isModifierOnlyKey("Meta")).toBe(true);
+  });
+
+  it("is false for ordinary keys", () => {
+    expect(isModifierOnlyKey("]")).toBe(false);
+    expect(isModifierOnlyKey("a")).toBe(false);
+    expect(isModifierOnlyKey("Tab")).toBe(false);
+  });
+});
+
+describe("lyricsCycleDirection", () => {
+  const base = {
+    altKey: false,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    code: "",
+  };
+
+  it("returns 1 for Alt+BracketRight and -1 for Alt+BracketLeft", () => {
+    expect(
+      lyricsCycleDirection({ ...base, altKey: true, code: "BracketRight" }),
+    ).toBe(1);
+    expect(
+      lyricsCycleDirection({ ...base, altKey: true, code: "BracketLeft" }),
+    ).toBe(-1);
+  });
+
+  it("matches on e.code even when e.key is a Mac-US typographic quote", () => {
+    // Option+] / Option+[ on a US Mac layout report e.key as a typographic
+    // quote, but e.code is still the physical bracket key.
+    expect(
+      lyricsCycleDirection({
+        ...base,
+        altKey: true,
+        code: "BracketRight",
+        key: "‘",
+      }),
+    ).toBe(1);
+    expect(
+      lyricsCycleDirection({
+        ...base,
+        altKey: true,
+        code: "BracketLeft",
+        key: "“",
+      }),
+    ).toBe(-1);
+  });
+
+  it("matches on e.code for other layouts producing other characters (e.g. Hebrew)", () => {
+    expect(
+      lyricsCycleDirection({
+        ...base,
+        altKey: true,
+        code: "BracketRight",
+        key: "ם",
+      }),
+    ).toBe(1);
+  });
+
+  it("does not trigger for AltGr (ctrlKey + altKey)", () => {
+    expect(
+      lyricsCycleDirection({
+        ...base,
+        altKey: true,
+        ctrlKey: true,
+        code: "BracketRight",
+      }),
+    ).toBe(0);
+  });
+
+  it("does not trigger with Shift held", () => {
+    expect(
+      lyricsCycleDirection({
+        ...base,
+        altKey: true,
+        shiftKey: true,
+        code: "BracketRight",
+      }),
+    ).toBe(0);
+  });
+
+  it("does not trigger with Meta held", () => {
+    expect(
+      lyricsCycleDirection({
+        ...base,
+        altKey: true,
+        metaKey: true,
+        code: "BracketRight",
+      }),
+    ).toBe(0);
+  });
+
+  it("returns 0 for a non-bracket key even with a bare Alt", () => {
+    expect(lyricsCycleDirection({ ...base, altKey: true, code: "KeyA" })).toBe(
+      0,
+    );
+  });
+
+  it("returns 0 without altKey at all", () => {
+    expect(lyricsCycleDirection({ ...base, code: "BracketRight" })).toBe(0);
+  });
+});
+
+describe("cycleShortcutLabel", () => {
+  it("shows the Option glyph on Mac and Alt+] elsewhere", () => {
+    expect(cycleShortcutLabel(true)).toBe("⌥]");
+    expect(cycleShortcutLabel(false)).toBe("Alt+]");
+  });
+});
+
+describe("candidateAnnouncement", () => {
+  it("announces 'N of total' (not the visible slash) plus the shortcut when there's something to cycle", () => {
+    const msg = candidateAnnouncement({
+      index: 1,
+      total: 3,
+      text: "I made my way back home",
+      fitHint: null,
+      isMac: false,
+    });
+    expect(msg).toBe(
+      "Suggestion 2 of 3: I made my way back home Alt+] for the next suggestion.",
+    );
+  });
+
+  it("uses the Mac-spoken shortcut and appends the fit hint sentence", () => {
+    const msg = candidateAnnouncement({
+      index: 1,
+      total: 3,
+      text: "I made my way back home",
+      fitHint: "may not fit the line",
+      isMac: true,
+    });
+    expect(msg).toBe(
+      "Suggestion 2 of 3: I made my way back home. May not fit the line. Option+] for the next suggestion.",
+    );
+  });
+
+  it("omits the index and the shortcut when there's nothing to cycle (single candidate)", () => {
+    const msg = candidateAnnouncement({
+      index: 0,
+      total: 1,
+      text: "I made my way back home",
+      fitHint: "may not rhyme",
+      isMac: false,
+    });
+    expect(msg).toBe("Suggestion: I made my way back home. May not rhyme.");
+  });
+});
+
 describe("rankLineCandidates", () => {
   it("ranks perfect > slant > none, drops failures, and caps at 3 (English)", () => {
     const result = rankLineCandidates(
@@ -2265,7 +2426,7 @@ describe("rankLineCandidates", () => {
       },
     );
 
-    expect(result.mayNotRhyme).toBe(false);
+    expect(result.fitHint).toBeNull();
     expect(result.candidates.map((c) => c.text)).toEqual([
       "I made my way back home",
       "I walk these streets alone",
@@ -2293,7 +2454,7 @@ describe("rankLineCandidates", () => {
       },
     );
 
-    expect(result.mayNotRhyme).toBe(false);
+    expect(result.fitHint).toBeNull();
     expect(result.candidates.map((c) => c.text)).toEqual([
       "אני אומר תפילה",
       "הלילה הזה הוא לילה",
@@ -2306,7 +2467,7 @@ describe("rankLineCandidates", () => {
     ]);
   });
 
-  it("keeps the single best-ranked candidate flagged mayNotRhyme when every candidate fails", () => {
+  it("keeps the single best-ranked candidate with fitHint 'may not fit the line' when both rhyme and length fail", () => {
     const result = rankLineCandidates(
       [
         "I turned away into the light", // none, 8 syllables (farther from target)
@@ -2320,10 +2481,40 @@ describe("rankLineCandidates", () => {
       },
     );
 
-    expect(result.mayNotRhyme).toBe(true);
+    expect(result.fitHint).toBe("may not fit the line");
     expect(result.candidates).toHaveLength(1);
     expect(result.candidates[0].text).toBe("Nothing stays the same at night");
     expect(result.candidates[0].rhyme).toBe("none");
+  });
+
+  it("flags fitHint 'may not rhyme' when only the rhyme target is missed (length ok / unset)", () => {
+    const result = rankLineCandidates(["Nothing stays the same at night"], {
+      mode: "next_line",
+      lyrics: "",
+      target: { lang: "en", rhymeWith: "home" },
+    });
+
+    expect(result.fitHint).toBe("may not rhyme");
+  });
+
+  it("flags fitHint 'may not match the length' when only the syllable target is missed and no rhyme was asked (e.g. alternative)", () => {
+    const result = rankLineCandidates(["Nothing stays the same at night"], {
+      mode: "alternative",
+      lyrics: "",
+      target: { lang: "en", syllables: [6, 6] },
+    });
+
+    expect(result.fitHint).toBe("may not match the length");
+  });
+
+  it("flags fitHint 'may not rhyme' for Hebrew too when only the rhyme target is missed", () => {
+    const result = rankLineCandidates(["אני אומר שלום"], {
+      mode: "next_line",
+      lyrics: "",
+      target: { lang: "he", rhymeWith: "לילה" },
+    });
+
+    expect(result.fitHint).toBe("may not rhyme");
   });
 
   it("dedupes candidates that differ only in case or whitespace", () => {
@@ -2361,7 +2552,38 @@ describe("rankLineCandidates", () => {
       target: { lang: "en" },
     });
     expect(result.candidates).toEqual([]);
-    expect(result.mayNotRhyme).toBe(false);
+    expect(result.fitHint).toBeNull();
+  });
+});
+
+describe("lineFitHint", () => {
+  it("returns 'may not rhyme' when only the rhyme target is missed", () => {
+    expect(
+      lineFitHint({ rhymeOk: false, syllableOk: true, hasRhymeTarget: true }),
+    ).toBe("may not rhyme");
+  });
+
+  it("returns 'may not match the length' when only length is missed (rhyme ok, or not asked)", () => {
+    expect(
+      lineFitHint({ rhymeOk: true, syllableOk: false, hasRhymeTarget: true }),
+    ).toBe("may not match the length");
+    expect(
+      lineFitHint({
+        rhymeOk: false,
+        syllableOk: false,
+        hasRhymeTarget: false,
+      }),
+    ).toBe("may not match the length");
+  });
+
+  it("returns 'may not fit the line' when both are missed", () => {
+    expect(
+      lineFitHint({
+        rhymeOk: false,
+        syllableOk: false,
+        hasRhymeTarget: true,
+      }),
+    ).toBe("may not fit the line");
   });
 });
 

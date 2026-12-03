@@ -1111,14 +1111,40 @@ export interface RankedLineCandidate {
   passes: boolean;
 }
 
+// The three honest hints for a kept-but-failing fallback candidate (see
+// RankLineCandidatesResult.fitHint below) — named by which target it
+// actually missed, not a one-size-fits-all "may not rhyme" that's wrong
+// whenever the failure was really about length (or there was no rhyme
+// target to miss in the first place, e.g. `alternative`).
+export type LineFitHint =
+  "may not rhyme" | "may not match the length" | "may not fit the line";
+
+// Maps a failing candidate's actual rhyme/length outcome to the hint text —
+// only meaningful to call when the candidate didn't pass (rhymeOk &&
+// syllableOk is false); callers that already know a candidate passed should
+// use fitHint: null instead of calling this.
+export function lineFitHint(opts: {
+  rhymeOk: boolean;
+  syllableOk: boolean;
+  hasRhymeTarget: boolean;
+}): LineFitHint {
+  const rhymeMissed = opts.hasRhymeTarget && !opts.rhymeOk;
+  const lengthMissed = !opts.syllableOk;
+  if (rhymeMissed && !lengthMissed) return "may not rhyme";
+  if (lengthMissed && !rhymeMissed) return "may not match the length";
+  return "may not fit the line";
+}
+
 export interface RankLineCandidatesResult {
   // Best-first, capped at 3. Empty when every raw candidate sanitized away
   // to nothing or was a verbatim copy of an existing line.
   candidates: RankedLineCandidate[];
-  // True only when `candidates` holds exactly one entry that did NOT pass
+  // Set only when `candidates` holds exactly one entry that did NOT pass
   // validation — every candidate failed, so the single best-ranked one is
-  // kept so the UI can still offer it, flagged with a "may not rhyme" hint.
-  mayNotRhyme: boolean;
+  // kept so the UI can still offer it, flagged with an honest hint naming
+  // which target it actually missed. Null whenever any candidate passed (or
+  // there are no candidates at all).
+  fitHint: LineFitHint | null;
 }
 
 const RHYME_RANK: Record<RankedLineCandidate["rhyme"], number> = {
@@ -1145,8 +1171,8 @@ function syllableDistance(
 // none, then by closeness to the syllable target. Array.prototype.sort is
 // stable (ES2019+), so equally-ranked candidates keep the model's/ranker's
 // original relative order. Top 3 of whatever passes; if NOTHING passes,
-// returns just the single best-ranked candidate with mayNotRhyme: true
-// rather than showing nothing at all.
+// returns just the single best-ranked candidate with a fitHint naming what
+// it actually missed, rather than showing nothing at all.
 export function rankLineCandidates(
   rawTexts: string[],
   opts: {
@@ -1179,9 +1205,12 @@ export function rankLineCandidates(
     seen.add(key);
     sanitized.push(text);
   }
-  if (sanitized.length === 0) return { candidates: [], mayNotRhyme: false };
+  if (sanitized.length === 0) return { candidates: [], fitHint: null };
 
-  const scored: RankedLineCandidate[] = sanitized.map((text) => {
+  const scored: (RankedLineCandidate & {
+    rhymeOk: boolean;
+    syllableOk: boolean;
+  })[] = sanitized.map((text) => {
     const endWord = stripTrailingPunct(lastWord(text));
     const rhyme: RankedLineCandidate["rhyme"] = opts.target.rhymeWith
       ? rhymes(endWord, opts.target.rhymeWith, opts.target.lang)
@@ -1192,7 +1221,14 @@ export function rankLineCandidates(
       (syllables >= opts.target.syllables[0] &&
         syllables <= opts.target.syllables[1]);
     const rhymeOk = !opts.target.rhymeWith || rhyme !== "none";
-    return { text, rhyme, syllables, passes: rhymeOk && syllableOk };
+    return {
+      text,
+      rhyme,
+      syllables,
+      passes: rhymeOk && syllableOk,
+      rhymeOk,
+      syllableOk,
+    };
   });
 
   const ranked = [...scored].sort((a, b) => {
@@ -1206,9 +1242,25 @@ export function rankLineCandidates(
 
   const passing = ranked.filter((c) => c.passes);
   if (passing.length > 0) {
-    return { candidates: passing.slice(0, 3), mayNotRhyme: false };
+    return { candidates: passing.slice(0, 3), fitHint: null };
   }
-  return { candidates: [ranked[0]], mayNotRhyme: true };
+  const best = ranked[0];
+  const fitHint = lineFitHint({
+    rhymeOk: best.rhymeOk,
+    syllableOk: best.syllableOk,
+    hasRhymeTarget: !!opts.target.rhymeWith,
+  });
+  return {
+    candidates: [
+      {
+        text: best.text,
+        rhyme: best.rhyme,
+        syllables: best.syllables,
+        passes: best.passes,
+      },
+    ],
+    fitHint,
+  };
 }
 
 function candidatesInstruction(hebrew: boolean, n: number): string {
@@ -1251,6 +1303,79 @@ export function cycleCandidateIndex(
 ): number {
   if (total <= 0) return 0;
   return (((index + direction) % total) + total) % total;
+}
+
+// The compact visible label taught next to the "1/3" badge — the overlay
+// only renders it when the badge itself is showing (2+ candidates), so
+// this doesn't need its own total/zero handling.
+export function cycleShortcutLabel(isMac: boolean): string {
+  return isMac ? "⌥]" : "Alt+]";
+}
+
+function cycleShortcutSpoken(isMac: boolean): string {
+  return isMac ? "Option+]" : "Alt+]";
+}
+
+function capitalize(s: string): string {
+  return s.length ? s[0].toUpperCase() + s.slice(1) : s;
+}
+
+// The complete sentence the candidate badge's aria-live region speaks —
+// "2 of 3" rather than the visible "2/3" (a slash reads inconsistently
+// across screen readers), the real fitHint instead of a hard-coded "may
+// not rhyme", and the cycle shortcut only when there's actually something
+// to cycle to (total > 1) — so nothing is spoken that isn't true.
+export function candidateAnnouncement(opts: {
+  index: number;
+  total: number;
+  text: string;
+  fitHint: LineFitHint | null;
+  isMac: boolean;
+}): string {
+  const canCycle = opts.total > 1;
+  let out = canCycle
+    ? `Suggestion ${opts.index + 1} of ${opts.total}: ${opts.text}`
+    : `Suggestion: ${opts.text}`;
+  if (opts.fitHint) out += `. ${capitalize(opts.fitHint)}.`;
+  if (canCycle)
+    out += ` ${cycleShortcutSpoken(opts.isMac)} for the next suggestion.`;
+  return out;
+}
+
+// Whether a keydown event is just a modifier being pressed on its own (e.g.
+// the Option/Alt key down before the writer presses the bracket). Callers
+// must return early on this rather than falling through to "any key
+// dismisses the suggestion" — otherwise Alt+]/Alt+[ can never be pressed,
+// since the Alt keydown itself arrives first and dismisses before ] does.
+export function isModifierOnlyKey(key: string): boolean {
+  return (
+    key === "Alt" ||
+    key === "AltGraph" ||
+    key === "Shift" ||
+    key === "Control" ||
+    key === "Meta"
+  );
+}
+
+// Whether a keydown event is the Alt+]/Alt+[ cycle shortcut, and which
+// direction. Matches on e.code (the physical key, BracketRight/BracketLeft)
+// rather than e.key, because Option is a character modifier on macOS: a US
+// layout reports e.key as a typographic quote for Option+]/Option+[, and
+// other layouts (Hebrew, etc.) report yet other characters from the same
+// physical keys. AltGr (ctrlKey + altKey) and any other modifier combo must
+// not trigger — only a bare Alt.
+export function lyricsCycleDirection(e: {
+  key?: string;
+  code: string;
+  altKey: boolean;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+}): 1 | -1 | 0 {
+  if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return 0;
+  if (e.code === "BracketRight") return 1;
+  if (e.code === "BracketLeft") return -1;
+  return 0;
 }
 
 // Next word wins right after a finished word (cursor follows whitespace), or

@@ -17,6 +17,10 @@ import { getAIConfigWithoutKey } from "../../../db/queries/ai";
 import { clearStyleMemory } from "../../../db/queries/lyrics-ai";
 import { resolveFeatureConfig } from "../../../lib/ai";
 import { aiBadgeLabel } from "../../../lib/lyrics-privacy";
+import {
+  isModifierOnlyKey,
+  lyricsCycleDirection,
+} from "../../../lib/lyrics-ai";
 import type { Project, AIConfig, LyricSuggestionMode } from "../../../types";
 import LyricsAiOverlay, { type LyricsAiOverlayHandle } from "./LyricsAiOverlay";
 
@@ -540,27 +544,39 @@ function LyricsTab(
               }}
               onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
               onKeyDown={(e) => {
+                // A bare modifier keydown (e.g. Option/Alt pressed just
+                // before ]) must not fall through to the dismiss branch
+                // below — otherwise the suggestion is already gone by the
+                // time the bracket key arrives.
+                if (isModifierOnlyKey(e.key)) return;
+
                 if (e.key === "Tab") {
                   if (overlayRef.current?.hasSuggestion()) {
                     e.preventDefault();
                     overlayRef.current.acceptSuggestion();
                     return;
                   }
-                } else if (
-                  e.altKey &&
-                  (e.key === "]" || e.key === "[") &&
-                  overlayRef.current?.hasSuggestion()
-                ) {
-                  // R5: Alt+]/Alt+[ cycle through the current suggestion's
-                  // candidates — must not fall through to the dismiss
-                  // branch below, which otherwise treats any non-Tab key
-                  // as "the writer moved on, drop the suggestion".
-                  e.preventDefault();
-                  if (e.key === "]") overlayRef.current.cycleNextCandidate();
-                  else overlayRef.current.cyclePrevCandidate();
-                } else {
-                  overlayRef.current?.dismissSuggestion();
+                  return;
                 }
+
+                const cycleDir = lyricsCycleDirection(e);
+                if (cycleDir && overlayRef.current?.hasSuggestion()) {
+                  // R5: Alt+]/Alt+[ cycle through the current suggestion's
+                  // candidates. Only swallow the key when a cycle actually
+                  // happened (2+ candidates) — otherwise the typographic
+                  // character these Option combos produce on Mac/other
+                  // layouts must still reach the textarea.
+                  const cycled =
+                    cycleDir === 1
+                      ? overlayRef.current.cycleNextCandidate()
+                      : overlayRef.current.cyclePrevCandidate();
+                  if (cycled) {
+                    e.preventDefault();
+                    return;
+                  }
+                }
+
+                overlayRef.current?.dismissSuggestion();
               }}
             />
           </div>

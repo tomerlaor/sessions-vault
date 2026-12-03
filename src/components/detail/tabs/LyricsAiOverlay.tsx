@@ -28,12 +28,15 @@ import {
   buildLyricsSuggestionPrompt,
   buildLyricsPopupPrompt,
   buildNextWordOptionsPrompt,
+  candidateAnnouncement,
   candidateIndicatorLabel,
   chorusMirrorLine,
+  cycleShortcutLabel,
   computeCandidateTarget,
   cycleCandidateIndex,
   determineSuggestionMode,
   isHebrew,
+  type LineFitHint,
   lyricsInlinePromptId,
   lyricsPopupPromptId,
   nextWordOptionsPromptId,
@@ -97,10 +100,12 @@ export interface LyricsAiOverlayHandle {
   acceptSuggestion: () => void;
   dismissSuggestion: () => void;
   // R5: Alt+]/Alt+[ — cycle through the current line-level mode's
-  // candidates (completion/next_line/alternative, inline mode only). A
-  // no-op when there's nothing to cycle through (0 or 1 candidate).
-  cycleNextCandidate: () => void;
-  cyclePrevCandidate: () => void;
+  // candidates (completion/next_line/alternative, inline mode only).
+  // Returns whether a cycle actually happened — false for 0/1 candidates
+  // and for next_word, so callers (LyricsTab's onKeyDown) know not to
+  // preventDefault/swallow the key when there's nothing to cycle.
+  cycleNextCandidate: () => boolean;
+  cyclePrevCandidate: () => boolean;
 }
 
 interface PopupItem {
@@ -119,11 +124,29 @@ interface Props {
   onInsert: (text: string, mode: LyricSuggestionMode) => void;
 }
 
+// Mirrors useProjectShortcuts.ts's Mac detection exactly, so the cycle
+// shortcut's visible/spoken label agrees with the shortcut's real behavior.
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad/.test(navigator.platform ?? "");
+
 const DEFAULT_CFG: LyricsAIConfig = {
   enabled: false,
   mode: "inline",
   enabledModes: ["completion"],
   feedbackMode: "minimal",
+};
+
+// Visually hidden but still reachable by screen readers — used for the
+// candidate badge's full spoken sentence so the decorative visible bits
+// (the "1/3", the shortcut label) don't also get announced and double-speak.
+const VISUALLY_HIDDEN_STYLE: React.CSSProperties = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  overflow: "hidden",
+  clip: "rect(0 0 0 0)",
+  whiteSpace: "nowrap",
 };
 
 const BACKDROP_STYLE: React.CSSProperties = {
@@ -175,7 +198,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     // indicator and Alt+]/Alt+[ are no-ops in that case.
     const [candidates, setCandidates] = useState<string[]>([]);
     const [candidateIndex, setCandidateIndex] = useState(0);
-    const [mayNotRhyme, setMayNotRhyme] = useState(false);
+    const [fitHint, setFitHint] = useState<LineFitHint | null>(null);
     const [currentMode, setCurrentMode] = useState<LyricSuggestionMode | null>(
       null,
     );
@@ -340,7 +363,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         setCurrentSuggestion(null);
         setCandidates([]);
         setCandidateIndex(0);
-        setMayNotRhyme(false);
+        setFitHint(null);
         setStatus("idle");
         return;
       }
@@ -373,7 +396,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           setCurrentSuggestion(null);
           setCandidates([]);
           setCandidateIndex(0);
-          setMayNotRhyme(false);
+          setFitHint(null);
           setPopupItems([]);
           setStatus("idle");
           return;
@@ -420,7 +443,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           setCurrentSuggestion(null);
           setCandidates([]);
           setCandidateIndex(0);
-          setMayNotRhyme(false);
+          setFitHint(null);
           setPopupItems([]);
           setStatus("loading");
           try {
@@ -665,7 +688,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             if (suggestion) {
               setCandidates([suggestion]);
               setCandidateIndex(0);
-              setMayNotRhyme(false);
+              setFitHint(null);
               setGhostText(suggestion);
               setCurrentSuggestion(suggestion);
               setStatus("ready");
@@ -685,7 +708,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           setCurrentSuggestion(null);
           setCandidates([]);
           setCandidateIndex(0);
-          setMayNotRhyme(false);
+          setFitHint(null);
           setStatus("loading");
           try {
             const candidateInput = { ...baseInput, mode };
@@ -753,7 +776,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               const texts = ranked.candidates.map((c) => c.text);
               setCandidates(texts);
               setCandidateIndex(0);
-              setMayNotRhyme(ranked.mayNotRhyme);
+              setFitHint(ranked.fitHint);
               setGhostText(texts[0]);
               setCurrentSuggestion(texts[0]);
               setStatus("ready");
@@ -869,7 +892,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         setCurrentSuggestion(null);
         setCandidates([]);
         setCandidateIndex(0);
-        setMayNotRhyme(false);
+        setFitHint(null);
         setStatus("idle");
         setPopupItems([]);
 
@@ -908,7 +931,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         setCurrentSuggestion(null);
         setCandidates([]);
         setCandidateIndex(0);
-        setMayNotRhyme(false);
+        setFitHint(null);
         setStatus("idle");
         setPopupItems([]);
 
@@ -942,8 +965,8 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     );
 
     const cycleCandidate = useCallback(
-      (direction: 1 | -1) => {
-        if (cfg.mode !== "inline" || candidates.length <= 1) return;
+      (direction: 1 | -1): boolean => {
+        if (cfg.mode !== "inline" || candidates.length <= 1) return false;
         const next = cycleCandidateIndex(
           candidateIndex,
           candidates.length,
@@ -952,6 +975,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         setCandidateIndex(next);
         setGhostText(candidates[next]);
         setCurrentSuggestion(candidates[next]);
+        return true;
       },
       [cfg.mode, candidates, candidateIndex],
     );
@@ -974,7 +998,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             setCurrentSuggestion(null);
             setCandidates([]);
             setCandidateIndex(0);
-            setMayNotRhyme(false);
+            setFitHint(null);
             setStatus("idle");
           }
         },
@@ -998,7 +1022,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         <div
           style={{
             position: "absolute",
-            right: 10,
+            insetInlineEnd: 10,
             top: 8,
             fontSize: 11,
             color: "var(--text-3)",
@@ -1030,7 +1054,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         <div
           style={{
             position: "absolute",
-            right: 10,
+            insetInlineEnd: 10,
             top: 8,
             fontSize: 11,
             color: "var(--text-3)",
@@ -1050,20 +1074,24 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         ? smartJoinCompletion(draft.slice(0, selectionStart), ghostText)
         : ghostText;
 
-    // R5: the "1/3"-style cycling indicator and the "may not rhyme" hint —
-    // both only apply to completion/next_line/alternative's ghost text
-    // (next_word's options render as a list below, not as ghost text).
-    // null/false when there's nothing to say (a single candidate that did
-    // pass validation), so no indicator renders at all in that case.
+    // R5: the "1/3"-style cycling indicator and the fit hint — both only
+    // apply to completion/next_line/alternative's ghost text (next_word's
+    // options render as a list below, not as ghost text). null when
+    // there's nothing to say (a single candidate that did pass
+    // validation), so no indicator renders at all in that case.
     const candidateLabel =
       currentMode && currentMode !== "next_word"
         ? candidateIndicatorLabel(candidateIndex, candidates.length)
         : null;
+    // Whether there's actually something to cycle to — also gates the
+    // discoverability shortcut label, so it never appears next to a hidden
+    // or single-candidate indicator.
+    const canCycleCandidates = candidateLabel !== null;
     const showCandidateMeta =
       cfg.mode === "inline" &&
       currentMode !== "next_word" &&
       !!ghostText &&
-      (candidateLabel !== null || mayNotRhyme);
+      (candidateLabel !== null || fitHint !== null);
 
     return (
       <>
@@ -1099,28 +1127,39 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
 
         {showCandidateMeta && (
           <div
-            aria-live="polite"
             style={{
               position: "absolute",
-              right: 10,
+              insetInlineEnd: 10,
               top: 8,
               display: "flex",
               gap: 6,
               alignItems: "center",
               fontSize: 10.5,
-              color: "var(--text-3)",
+              color: "var(--text-muted)",
               pointerEvents: "none",
               zIndex: 5,
             }}
           >
-            {candidateLabel && (
-              <span aria-label={`Suggestion ${candidateLabel}`}>
-                {candidateLabel}
-              </span>
-            )}
-            {mayNotRhyme && (
-              <span style={{ fontStyle: "italic" }}>may not rhyme</span>
-            )}
+            <span aria-hidden="true" style={{ display: "flex", gap: 6 }}>
+              {candidateLabel && <span>{candidateLabel}</span>}
+              {canCycleCandidates && <span>{cycleShortcutLabel(IS_MAC)}</span>}
+              {fitHint && (
+                <span style={{ fontStyle: "italic" }}>{fitHint}</span>
+              )}
+            </span>
+            <span
+              aria-live="polite"
+              aria-atomic="true"
+              style={VISUALLY_HIDDEN_STYLE}
+            >
+              {candidateAnnouncement({
+                index: candidateIndex,
+                total: candidates.length,
+                text: displayGhostText,
+                fitHint,
+                isMac: IS_MAC,
+              })}
+            </span>
           </div>
         )}
 
