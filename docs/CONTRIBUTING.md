@@ -41,7 +41,7 @@ npx eslint .
 
 ## CI Gate
 
-Every PR runs `cargo fmt --check`, `cargo clippy`, `prettier --check`, and `eslint`. If CI fails, the PR won't be reviewed until it passes.
+Every PR runs `cargo fmt --check`, `cargo clippy --locked`, `cargo test --locked`, `prettier --check`, `eslint`, and `vitest`. A non-blocking `cargo-deny` advisories job also runs. If a required CI job fails, the PR won't be reviewed until it passes.
 
 ## Releasing (macOS signing & notarization)
 

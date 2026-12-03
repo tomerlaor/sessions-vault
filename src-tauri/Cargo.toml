@@ -4,6 +4,7 @@ version = "0.2.0"
 description = "SeshKi — Your DAW projects, organized."
 authors = ["Tomer Laor"]
 edition = "2021"
+rust-version = "1.90"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
