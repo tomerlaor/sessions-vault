@@ -809,11 +809,12 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         setPopupItems([]);
 
         if (spanId) {
-          const record = outcomeTracker.decide(
-            suggestionId(spanId, candidateIndex),
-            "accepted",
-          );
-          if (record) void recordAiOutcome(record);
+          const { accepted, superseded } =
+            outcomeTracker.acceptAndSupersedeSiblings(
+              suggestionId(spanId, candidateIndex),
+            );
+          if (accepted) void recordAiOutcome(accepted);
+          for (const record of superseded) void recordAiOutcome(record);
         }
 
         await Promise.all([

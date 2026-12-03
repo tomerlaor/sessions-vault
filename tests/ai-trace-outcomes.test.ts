@@ -189,6 +189,41 @@ describe("SuggestionOutcomeTracker", () => {
     expect(superseded.map((r) => r.candidateIndex).sort()).toEqual([0, 2]);
   });
 
+  it("accepting one popup item supersedes the other items in that set right away", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    const ids = [0, 1, 2].map((i) => tracker.show("span-1", i, 0));
+
+    const { accepted, superseded } = tracker.acceptAndSupersedeSiblings(
+      ids[1],
+      15,
+    );
+
+    expect(accepted).toMatchObject({
+      suggestionId: "span-1:1",
+      candidateIndex: 1,
+      outcome: "accepted",
+      decidedAt: 15,
+      latencyToDecisionMs: 15,
+    });
+    expect(superseded).toHaveLength(2);
+    expect(superseded.map((r) => r.candidateIndex).sort()).toEqual([0, 2]);
+    expect(superseded.every((r) => r.outcome === "superseded")).toBe(true);
+    expect(superseded.every((r) => r.latencyToDecisionMs === 15)).toBe(true);
+    // The set is fully resolved — nothing left to expire or re-accept.
+    expect(tracker.supersedeOpen()).toEqual([]);
+    expect(tracker.decide(ids[0], "accepted")).toBeNull();
+  });
+
+  it("acceptAndSupersedeSiblings does not supersede unrelated open items when the id was never shown", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    const other = tracker.show("span-other", 0, 0);
+    expect(tracker.acceptAndSupersedeSiblings("span-1:1", 10)).toEqual({
+      accepted: null,
+      superseded: [],
+    });
+    expect(tracker.decide(other, "dismissed")?.outcome).toBe("dismissed");
+  });
+
   it("re-showing the same spanId+index (e.g. the ghost-text slot and its matching popup row) keeps the original displayedAt", () => {
     let now = 0;
     const tracker = new SuggestionOutcomeTracker(() => now);

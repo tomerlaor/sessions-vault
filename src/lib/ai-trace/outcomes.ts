@@ -110,6 +110,21 @@ export class SuggestionOutcomeTracker {
     return this.resolveOpen("superseded", now);
   }
 
+  // Accept one displayed candidate and immediately mark every other
+  // still-open suggestion — the rest of the same popup / next-word set —
+  // as superseded, so the log does not leave siblings hanging until a
+  // later batch or unmount (UX nit on #140 / #91). If `id` was never
+  // shown or was already decided, this is a no-op: it does not touch
+  // unrelated open items.
+  acceptAndSupersedeSiblings(
+    id: string,
+    now = this.clock(),
+  ): { accepted: OutcomeRecord | null; superseded: OutcomeRecord[] } {
+    const accepted = this.decide(id, "accepted", now);
+    if (!accepted) return { accepted: null, superseded: [] };
+    return { accepted, superseded: this.supersedeOpen(now) };
+  }
+
   expireOpen(now = this.clock()): OutcomeRecord[] {
     return this.resolveOpen("expired", now);
   }
