@@ -47,6 +47,16 @@ describe("CloudConsentDialog markup", () => {
     expect(html).toMatch(/Tab Agent/);
     expect(html).toMatch(/lyrics helper/i);
   });
+
+  it("discloses OpenRouter routing only when OpenRouter is the shown provider", () => {
+    const openrouterHtml = renderDialog({ provider: "openrouter" });
+    expect(openrouterHtml).toMatch(/route/i);
+    expect(openrouterHtml).toMatch(/upstream/i);
+
+    const openaiHtml = renderDialog({ provider: "openai" });
+    expect(openaiHtml).not.toMatch(/route/i);
+    expect(openaiHtml).not.toMatch(/upstream/i);
+  });
 });
 
 describe("CloudConsentSection markup", () => {
