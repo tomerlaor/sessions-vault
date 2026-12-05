@@ -55,6 +55,12 @@ import {
   logAI,
   resolveAiLogEnv,
   NEXT_WORD_MAX_OUTPUT_TOKENS,
+  generateLyricsLineCandidates,
+  LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS,
+  LYRICS_CANDIDATE_CAP,
+  lyricsCandidatesSchema,
+  buildPopupSuggestionsSchema,
+  filterPopupSuggestions,
 } from "../src/lib/ai";
 import { traced, MemoryTraceStore } from "../src/lib/ai-trace";
 import type { AIConfig } from "../src/types";
@@ -65,6 +71,107 @@ const cfg: AIConfig = {
   baseUrl: "",
   model: "gpt-4.1-mini",
 };
+
+describe("lyricsCandidatesSchema", () => {
+  it("accepts any number of candidates at or above 1, including 6+", () => {
+    expect(
+      lyricsCandidatesSchema.safeParse({
+        candidates: [{ text: "a", endWord: "a" }],
+      }).success,
+    ).toBe(true);
+    expect(
+      lyricsCandidatesSchema.safeParse({
+        candidates: Array.from({ length: 6 }, (_, i) => ({
+          text: `line ${i}`,
+          endWord: `${i}`,
+        })),
+      }).success,
+    ).toBe(true);
+  });
+
+  it("rejects 0 candidates", () => {
+    expect(lyricsCandidatesSchema.safeParse({ candidates: [] }).success).toBe(
+      false,
+    );
+  });
+
+  // R5 review: endWord/intendedRhyme are never trusted for validation (only
+  // the local prosody engine is), so neither should be required — a model
+  // that skips one must not fail the whole response.
+  it("endWord and intendedRhyme are both optional", () => {
+    expect(
+      lyricsCandidatesSchema.safeParse({
+        candidates: [{ text: "a", endWord: "a", intendedRhyme: "day" }],
+      }).success,
+    ).toBe(true);
+    expect(
+      lyricsCandidatesSchema.safeParse({
+        candidates: [{ text: "a" }],
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe("buildPopupSuggestionsSchema", () => {
+  // R5 review: mode is validated as a plain string now — a disabled/unknown
+  // mode on one item must not fail the whole response (filterPopupSuggestions
+  // is what actually drops it, after parsing).
+  it("accepts any mode string, including a disabled or unknown one", () => {
+    const schema = buildPopupSuggestionsSchema(["completion", "next_line"]);
+    expect(
+      schema.safeParse({ suggestions: [{ mode: "completion", text: "x" }] })
+        .success,
+    ).toBe(true);
+    expect(
+      schema.safeParse({ suggestions: [{ mode: "alternative", text: "x" }] })
+        .success,
+    ).toBe(true);
+    expect(
+      schema.safeParse({ suggestions: [{ mode: "made_up", text: "x" }] })
+        .success,
+    ).toBe(true);
+  });
+
+  it("lists the enabled modes in the mode field's description", () => {
+    const schema = buildPopupSuggestionsSchema(["completion", "next_line"]);
+    const modeField = schema.shape.suggestions.element.shape.mode;
+    expect(modeField.description).toContain("completion");
+    expect(modeField.description).toContain("next_line");
+    expect(modeField.description).not.toContain("next_word");
+  });
+
+  it("falls back to every mode in the description when enabledModes is empty", () => {
+    const schema = buildPopupSuggestionsSchema([]);
+    const modeField = schema.shape.suggestions.element.shape.mode;
+    expect(modeField.description).toContain("next_word");
+  });
+});
+
+describe("filterPopupSuggestions", () => {
+  const items = [
+    { mode: "completion", text: "a" },
+    { mode: "next_word", text: "b" },
+    { mode: "next_line", text: "c" },
+  ];
+
+  it("keeps only items whose mode is in enabledModes", () => {
+    expect(filterPopupSuggestions(items, ["completion", "next_line"])).toEqual([
+      { mode: "completion", text: "a" },
+      { mode: "next_line", text: "c" },
+    ]);
+  });
+
+  it("drops everything when enabledModes is empty (a plain intersection, no fallback)", () => {
+    expect(filterPopupSuggestions(items, [])).toEqual([]);
+  });
+
+  it("drops an unknown/made-up mode even if enabledModes is non-empty", () => {
+    const withUnknown = [...items, { mode: "made_up", text: "d" }];
+    expect(filterPopupSuggestions(withUnknown, ["completion"])).toEqual([
+      { mode: "completion", text: "a" },
+    ]);
+  });
+});
 
 describe("lyrics AI call sites in ai.ts", () => {
   beforeEach(() => {
@@ -93,6 +200,60 @@ describe("lyrics AI call sites in ai.ts", () => {
     expect(opts.maxRetries).toBe(0);
     expect(opts.abortSignal).toBe(controller.signal);
     expect(typeof opts.experimental_repairText).toBe("function");
+  });
+
+  it("generateLyricsLineCandidates (standard path): makes exactly one generateObject call with the candidates schema and token cap", async () => {
+    generateObjectMock.mockResolvedValueOnce({
+      object: {
+        candidates: [
+          { text: "a quiet kind of leaving", endWord: "leaving" },
+          { text: "a sudden kind of leaving", endWord: "leaving" },
+          { text: "a slow and careful goodbye", endWord: "goodbye" },
+        ],
+      },
+      usage: {},
+      finishReason: "stop",
+      response: { modelId: "mock" },
+    });
+    const controller = new AbortController();
+    const result = await generateLyricsLineCandidates(
+      cfg,
+      "sys",
+      "prompt",
+      controller.signal,
+    );
+    expect(generateObjectMock).toHaveBeenCalledTimes(1);
+    expect(generateTextMock).not.toHaveBeenCalled();
+    const opts = generateObjectMock.mock.calls[0][0];
+    expect(opts.maxOutputTokens).toBe(LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS);
+    expect(opts.maxRetries).toBe(0);
+    expect(opts.abortSignal).toBe(controller.signal);
+    expect(result.candidates.map((c) => c.text)).toEqual([
+      "a quiet kind of leaving",
+      "a sudden kind of leaving",
+      "a slow and careful goodbye",
+    ]);
+  });
+
+  // R5 review: the schema no longer caps candidates at 5 (a 6+ reply must
+  // still parse), so an over-generous model is trimmed locally instead.
+  it("generateLyricsLineCandidates: slices a reply with more than LYRICS_CANDIDATE_CAP candidates", async () => {
+    generateObjectMock.mockResolvedValueOnce({
+      object: {
+        candidates: Array.from(
+          { length: LYRICS_CANDIDATE_CAP + 3 },
+          (_, i) => ({
+            text: `line ${i}`,
+          }),
+        ),
+      },
+      usage: {},
+      finishReason: "stop",
+      response: { modelId: "mock" },
+    });
+    const result = await generateLyricsLineCandidates(cfg, "sys", "prompt");
+    expect(result.candidates).toHaveLength(LYRICS_CANDIDATE_CAP);
+    expect(result.candidates[0].text).toBe("line 0");
   });
 
   it("generateNextWordOptions reports usage and timing via the optional onMetrics callback", async () => {
@@ -278,7 +439,13 @@ describe("lyrics AI call sites in ai.ts", () => {
 
   it("generatePopupSuggestions passes maxOutputTokens: 300, maxRetries: 1, and the abort signal", async () => {
     const controller = new AbortController();
-    await generatePopupSuggestions(cfg, "sys", "prompt", controller.signal);
+    await generatePopupSuggestions(
+      cfg,
+      "sys",
+      "prompt",
+      undefined,
+      controller.signal,
+    );
     expect(generateObjectMock).toHaveBeenCalledTimes(1);
     const opts = generateObjectMock.mock.calls[0][0];
     expect(opts.maxOutputTokens).toBe(300);
@@ -538,6 +705,42 @@ describe("OpenRouter decisions pipeline (generate, then decide)", () => {
     expect(onMetrics.mock.calls[0][0].pickedIndex).toBe(2);
   });
 
+  it("generateLyricsLineCandidates (decisions path): generates then ranks, returning the full ranked list", async () => {
+    generateTextMock
+      .mockResolvedValueOnce(mockTextResult("cand A"))
+      .mockResolvedValueOnce(mockTextResult("cand B"))
+      .mockResolvedValueOnce(mockTextResult("cand C"));
+    const fetchMock = stubDecisionsFetch({
+      type: "choice",
+      choice: "c1",
+      probabilities: { c0: 0.1, c1: 0.8, c2: 0.1 },
+    });
+
+    const onMetrics = vi.fn();
+    const result = await generateLyricsLineCandidates(
+      orCfg,
+      "sys",
+      "prompt",
+      undefined,
+      onMetrics,
+    );
+
+    expect(result.candidates.map((c) => c.text)).toEqual([
+      "cand B",
+      "cand A",
+      "cand C",
+    ]);
+    expect(generateTextMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(onMetrics).toHaveBeenCalledTimes(1);
+    expect(onMetrics.mock.calls[0][0].generator?.count).toBe(3);
+    expect(onMetrics.mock.calls[0][0].unrankedCandidates).toEqual([
+      "cand A",
+      "cand B",
+      "cand C",
+    ]);
+  });
+
   it("generatePopupSuggestions: ranks suggestions within the list", async () => {
     generateObjectMock.mockResolvedValueOnce({
       object: {
@@ -556,8 +759,35 @@ describe("OpenRouter decisions pipeline (generate, then decide)", () => {
       probabilities: { c0: 0.2, c1: 0.8 },
     });
 
-    const result = await generatePopupSuggestions(orCfg, "sys", "prompt");
+    const result = await generatePopupSuggestions(orCfg, "sys", "prompt", [
+      "completion",
+      "next_line",
+    ]);
     expect(result.suggestions.map((s) => s.text)).toEqual(["s2", "s1"]);
+  });
+
+  it("generatePopupSuggestions (decisions path): drops a suggestion whose mode isn't enabled", async () => {
+    generateObjectMock.mockResolvedValueOnce({
+      object: {
+        suggestions: [
+          { mode: "completion", text: "s1" },
+          { mode: "next_word", text: "s2" }, // not enabled below
+        ],
+      },
+      usage: {},
+      finishReason: "stop",
+      response: { modelId: "mock" },
+    });
+    stubDecisionsFetch({
+      type: "choice",
+      choice: "c0",
+      probabilities: { c0: 1 },
+    });
+
+    const result = await generatePopupSuggestions(orCfg, "sys", "prompt", [
+      "completion",
+    ]);
+    expect(result.suggestions.map((s) => s.mode)).toEqual(["completion"]);
   });
 
   it("generateStyleSummary uses the generator model and never calls the decisions endpoint", async () => {

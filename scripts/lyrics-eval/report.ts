@@ -384,7 +384,10 @@ export function buildMarkdownReport(run: EvalRunResult): string {
     `- Generated: ${run.meta.generatedAt} · Fixtures: ${run.meta.fixtureCount} · n per case: ${run.meta.n}` +
       (run.meta.promptVersion
         ? ` · Prompt version: \`${run.meta.promptVersion}\``
-        : ""),
+        : "") +
+      (run.meta.candidatesMode
+        ? " · Path: multi-candidate (`--line-candidates`)"
+        : " · Path: legacy single-line"),
   );
   lines.push(
     `- Total trials: ${stats.totalTrials} (errors: ${stats.errorCount} (length/reasoning: ${stats.errorKinds.lengthOrReasoning}, other: ${stats.errorKinds.other}))`,

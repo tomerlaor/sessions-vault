@@ -12,8 +12,11 @@ import {
   CURSOR_MARKER,
   isCopyOfExistingLine,
   sanitizeLyricsOutput,
+  trimRepeatedTail,
   type SanitizeMode,
 } from "./lyrics-sanitize";
+import { smartJoinCompletion } from "./lyrics-join";
+import { isKnownEnglishWord } from "./prosody/en";
 
 // Warms the English dictionary on first use of this module so later calls
 // get dictionary-backed rhymes/syllables; every nextLineTargets() call
@@ -56,7 +59,7 @@ export function isHebrew(text: string): boolean {
 // fresh Hebrew song (empty lyrics, Hebrew songContext) always picked the
 // English prompt set and the model answered in English about a Hebrew brief
 // it could clearly see — not a wording problem, a wrong-language-prompt bug.
-function detectHebrewContext(input: {
+export function detectHebrewContext(input: {
   lyrics: string;
   currentLine: string;
   songContext?: string | null;
@@ -577,16 +580,21 @@ function sectionContextLine(
 
 // Completion's remaining-syllable budget: the full target line length (R4's
 // nextLineTargets, based on the previous lines) minus however many
-// syllables the typed prefix already used. Without this the model has no
-// sense of how much room is left and keeps writing a whole new clause past
-// the line (#79 / R6 — the "completions run long" cluster).
+// syllables are ALREADY typed on this line — both before and after the
+// cursor (mid-line editing leaves text on both sides). Without this the
+// model has no sense of how much room is left and keeps writing a whole new
+// clause past the line (#79 / R6 — the "completions run long" cluster).
+// Prompt wording ONLY: computeCandidateTarget validates candidates against
+// the full-line range directly (R5 review should-fix 1), not this
+// remainder, so this function only risks a slightly-off hint in the prompt
+// text, never a wrongly-rejected candidate.
 function remainingSyllableTarget(
-  prefix: string,
+  typed: string,
   fullLineRange: [number, number] | undefined,
   lang: ProsodyLang,
 ): [number, number] | undefined {
   if (!fullLineRange) return undefined;
-  const used = countSyllables(prefix, lang);
+  const used = countSyllables(typed, lang);
   const [min, max] = fullLineRange;
   const remMin = Math.max(0, min - used);
   const remMax = Math.max(remMin + 1, max - used);
@@ -732,8 +740,11 @@ function buildInlineUserPrompt(
       input.selectionStart,
     );
     const targets = nextLineTargets(draft, cursor);
+    // R5 review should-fix 3: budget against everything already typed on
+    // the line, not just the prefix — a candidate still has to flow into
+    // whatever's already typed after the cursor too.
     const remaining = remainingSyllableTarget(
-      input.textBeforeCursor,
+      input.currentLine,
       targets.syllables,
       lang,
     );
@@ -922,7 +933,7 @@ const MODE_INSTRUCTIONS_HE: Record<LyricSuggestionMode, string> = {
 // Stamped on every span's promptVersion (T1, #89) so later prompt rewrites
 // are comparable by version in the eval report. Bump this — and only
 // this — when prompt wording changes; it is not tied to app releases.
-export const PROMPT_VERSION = "2026-11-21.3";
+export const PROMPT_VERSION = "2026-11-21.4";
 
 // Stable id for a span's promptId, e.g. "lyrics.inline.next_line.he". Mirrors
 // the (mode, language) pair buildLyricsSuggestionPrompt already branches on,
@@ -1013,6 +1024,559 @@ export function buildLyricsPopupPrompt(input: LyricsPopupInput): {
   const prompt = `Full lyrics so far (⟨CURSOR⟩ marks the cursor):\n${lyricsBlock || "(empty)"}\n\nCurrent line: "${input.currentLine}"`;
 
   return { system, prompt };
+}
+
+// ─── R5: multi-candidate line suggestions ──────────────────────────────────
+// completion/next_line/alternative now ask the model for several
+// meaningfully different one-line candidates in a single structured call
+// (see src/lib/ai.ts's generateLyricsLineCandidates) instead of one streamed
+// line. Everything below is the pure, locally-run half of that pipeline:
+// sanitizing each candidate, computing what a line at this cursor should
+// look like (reusing the exact same target logic the prompt text itself is
+// built from, above), and validating/ranking/deduping the model's reply —
+// never trusting the model's own self-reported endWord/intendedRhyme.
+
+// A model that disobeys "don't repeat the prefix" and echoes the whole line
+// (prefix + continuation) back for `completion` would otherwise double the
+// prefix once smartJoinCompletion glues it on. Only strips at a genuine word
+// boundary (the matched prefix is followed by nothing, whitespace, or
+// punctuation) — never mid-word — so a textBeforeCursor that ends mid-word
+// (e.g. "I wan") is left alone rather than risk corrupting a real reply.
+function stripEchoedPrefix(text: string, textBeforeCursor: string): string {
+  const prefix = textBeforeCursor.trim();
+  if (!prefix) return text;
+  if (!text.toLowerCase().startsWith(prefix.toLowerCase())) return text;
+  const rest = text.slice(prefix.length);
+  if (rest !== "" && !/^[\s.,!?;:]/.test(rest)) return text;
+  return rest.replace(/^\s+/, "");
+}
+
+// The single sanitizer every candidate (from any of the three line modes,
+// any generation path) goes through before it's shown or validated: first
+// line only, no wrapping quotes/backticks/labels (sanitizeLyricsOutput,
+// lyrics-sanitize.ts), and — completion only — no doubled prefix.
+export function sanitizeSuggestion(
+  raw: string,
+  opts: { mode: SanitizeMode; textBeforeCursor?: string },
+): string {
+  let text = sanitizeLyricsOutput(raw, opts.mode);
+  if (text && opts.mode === "completion" && opts.textBeforeCursor) {
+    text = stripEchoedPrefix(text, opts.textBeforeCursor);
+  }
+  return text;
+}
+
+export interface CandidateTarget {
+  lang: ProsodyLang;
+  syllables?: [number, number];
+  rhymeWith?: string;
+}
+
+// Mirrors exactly the target logic buildInlineUserPrompt already uses to
+// WORD the prompt for each mode, so "what was asked for" and "what's
+// validated" never drift apart — see impliedRhymeTarget and nextLineTargets
+// above. Completion validates against the FULL-LINE range from
+// nextLineTargets, same as next_line — not remainingSyllableTarget's
+// remainder, which is prompt wording only (R5 review should-fix 1): the
+// candidate text rankLineCandidates scores is joined with whatever's
+// already typed before scoring (see rankLineCandidates below), so the
+// target it's compared against has to be the whole line's range too, not a
+// remaining budget that only fits the bare fragment. `alternative` has no
+// rhyme requirement; its syllable target is "about as long as the original
+// line", the same ±2 heuristic used elsewhere in this file.
+export function computeCandidateTarget(
+  input: LyricsSuggestionInput,
+): CandidateTarget {
+  const hebrew = detectHebrewContext(input);
+  const lang: ProsodyLang = hebrew ? "he" : "en";
+
+  if (input.mode === "completion") {
+    const { draft, cursor } = draftBeforeCurrentLine(
+      input.lyrics,
+      input.selectionStart,
+    );
+    const targets = nextLineTargets(draft, cursor);
+    const rhyme = impliedRhymeTarget(draft, cursor);
+    return { lang, syllables: targets.syllables, rhymeWith: rhyme?.word };
+  }
+
+  if (input.mode === "next_line") {
+    const targets = nextLineTargets(input.lyrics, input.selectionStart);
+    return { lang, syllables: targets.syllables, rhymeWith: targets.rhymeWith };
+  }
+
+  // alternative: no rhyme requirement, just a similar length.
+  const cleanedLine = cleanLine(input.currentLine) || input.currentLine;
+  const count = countSyllables(cleanedLine, lang);
+  return {
+    lang,
+    syllables: count > 0 ? [Math.max(1, count - 2), count + 2] : undefined,
+  };
+}
+
+export interface RankedLineCandidate {
+  text: string;
+  rhyme: "perfect" | "slant" | "none";
+  syllables: number;
+  // Whether this candidate satisfies every target that was actually given
+  // (a missing target is never a failure condition for it).
+  passes: boolean;
+  // Set only when `passes` is false AND this entry is being shown anyway
+  // (the all-failed fallback below) — the target it actually missed. null
+  // for anything that passed.
+  fitHint: LineFitHint | null;
+}
+
+// The three honest hints for a kept-but-failing fallback candidate (see
+// RankLineCandidatesResult.fitHint below) — named by which target it
+// actually missed, not a one-size-fits-all "may not rhyme" that's wrong
+// whenever the failure was really about length (or there was no rhyme
+// target to miss in the first place, e.g. `alternative`).
+export type LineFitHint =
+  "may not rhyme" | "may not match the length" | "may not fit the line";
+
+// Maps a failing candidate's actual rhyme/length outcome to the hint text —
+// only meaningful to call when the candidate didn't pass (rhymeOk &&
+// syllableOk is false); callers that already know a candidate passed should
+// use fitHint: null instead of calling this.
+export function lineFitHint(opts: {
+  rhymeOk: boolean;
+  syllableOk: boolean;
+  hasRhymeTarget: boolean;
+}): LineFitHint {
+  const rhymeMissed = opts.hasRhymeTarget && !opts.rhymeOk;
+  const lengthMissed = !opts.syllableOk;
+  if (rhymeMissed && !lengthMissed) return "may not rhyme";
+  if (lengthMissed && !rhymeMissed) return "may not match the length";
+  return "may not fit the line";
+}
+
+export interface RankLineCandidatesResult {
+  // Best-first, capped at 3. Empty when every raw candidate sanitized away
+  // to nothing or was a verbatim copy of an existing line. When at least
+  // one candidate passed validation, only passing ones are kept (unchanged
+  // from before) and each entry's fitHint is null. When NONE passed, up to
+  // 3 best-ranked candidates are kept anyway (R5 review #5 — keeping only
+  // one killed cycling, which Hebrew leans on heavily), each carrying its
+  // OWN fitHint via `candidates[i].fitHint` — a candidate that's merely
+  // closer-ranked isn't necessarily failing the same target as another.
+  candidates: RankedLineCandidate[];
+  // Convenience mirror of candidates[0]?.fitHint, for callers that only
+  // care about the top-ranked candidate (e.g. the eval runner, which only
+  // ever scores candidates[0]). null whenever any candidate passed (or
+  // there are no candidates at all) — see candidates[i].fitHint for the
+  // per-candidate breakdown an overlay cycling through the set needs.
+  fitHint: LineFitHint | null;
+}
+
+const RHYME_RANK: Record<RankedLineCandidate["rhyme"], number> = {
+  perfect: 0,
+  slant: 1,
+  none: 2,
+};
+
+function syllableDistance(
+  n: number,
+  target: [number, number] | undefined,
+): number {
+  if (!target) return 0;
+  const [min, max] = target;
+  if (n < min) return min - n;
+  if (n > max) return n - max;
+  return 0;
+}
+
+// Dedupe key for rankLineCandidates: case/whitespace-insensitive, and
+// (R5 review nit) punctuation-insensitive too ("Alone." / "alone" /
+// "ALONE!" are the same candidate) — \p{P} is Unicode-aware, so it also
+// strips Hebrew punctuation (gershayim, geresh) without touching the
+// letters themselves (letters are category L, never P).
+const DEDUPE_PUNCTUATION_RE = /\p{P}/gu;
+function dedupeKey(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(DEDUPE_PUNCTUATION_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Sanitizes, drops verbatim copies, dedupes (case/whitespace/punctuation-
+// insensitive), scores each survivor against `target` with the local
+// prosody engine (never the model's own endWord/intendedRhyme — same
+// "verify, don't trust" stance as verifyNextWordRhymes above), and ranks
+// perfect > slant > none, then by closeness to the syllable target.
+// Array.prototype.sort is stable (ES2019+), so equally-ranked candidates
+// keep the model's/ranker's original relative order. Top 3 of whatever
+// passes; if NOTHING passes, keeps up to 3 best-ranked candidates anyway
+// (R5 review #5 — keeping only one killed cycling, which Hebrew leans on
+// heavily), each with its OWN fitHint rather than copying the top one's.
+export function rankLineCandidates(
+  rawTexts: string[],
+  opts: {
+    mode: SanitizeMode;
+    textBeforeCursor?: string;
+    // #125/R5 review (blocker 1): completion's text already on the line
+    // after the cursor (mid-line editing) — a candidate that echoes it
+    // back (e.g. candidate " home alone tonight" when " tonight" is
+    // already there) is trimmed against it before ranking, same as the
+    // streaming fallback already does via trimRepeatedTail. Also used
+    // (blocker 2) to build the resulting whole line for rhyme scoring: the
+    // real end word can sit in this text, not in the candidate itself.
+    textAfterCursor?: string;
+    lyrics: string;
+    allow?: string;
+    target: CandidateTarget;
+  },
+): RankLineCandidatesResult {
+  const seen = new Set<string>();
+  const sanitized: string[] = [];
+  for (const raw of rawTexts) {
+    let text = sanitizeSuggestion(raw, {
+      mode: opts.mode,
+      textBeforeCursor: opts.textBeforeCursor,
+    });
+    if (!text) continue;
+    if (opts.mode === "completion" && opts.textAfterCursor) {
+      text = trimRepeatedTail(text, opts.textAfterCursor);
+      if (!text) continue;
+    }
+    if (
+      isCopyOfExistingLine(text, opts.lyrics, {
+        mode: opts.mode,
+        linePrefix: opts.textBeforeCursor,
+        allow: opts.allow,
+      })
+    ) {
+      continue;
+    }
+    const key = dedupeKey(text);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    sanitized.push(text);
+  }
+  if (sanitized.length === 0) return { candidates: [], fitHint: null };
+
+  const scored: (RankedLineCandidate & {
+    rhymeOk: boolean;
+    syllableOk: boolean;
+  })[] = sanitized.map((text) => {
+    // Completion's candidate is only the continuation — the real end word
+    // of the FINISHED line can sit in the untouched text after the cursor
+    // rather than in the candidate itself (e.g. candidate "ne" finishing
+    // "...all alo" with nothing after the cursor: the real end word is
+    // "alone", not "ne"; or a candidate that leads into existing
+    // after-cursor text, where that text's own last word is what actually
+    // ends the line). Syllables are scored on that SAME joined line too
+    // (R5 review should-fix 2) — computeCandidateTarget's completion
+    // target is the full line's range (see its comment above), so the
+    // thing compared against it has to be the full line, not the bare
+    // fragment (which double-counted against the typed prefix and ignored
+    // any already-typed after-cursor text).
+    const before = opts.textBeforeCursor ?? "";
+    const afterOnLine = opts.textAfterCursor ?? "";
+    const glued =
+      opts.mode === "completion" ? smartJoinCompletion(before, text) : text;
+    const joined =
+      opts.mode === "completion" ? before + glued + afterOnLine : text;
+    const endWord = stripTrailingPunct(lastWord(joined));
+    const syllables = countSyllables(joined, opts.target.lang);
+    const syllableOk =
+      !opts.target.syllables ||
+      (syllables >= opts.target.syllables[0] &&
+        syllables <= opts.target.syllables[1]);
+
+    // R5 review nit 1: the end word is already fixed by typed text sitting
+    // after the cursor — the model had no say in it, so rhyme isn't a fair
+    // criterion and ranking by it would be ranking on something the
+    // candidate didn't produce.
+    const hasAfterCursorWord =
+      opts.mode === "completion" && /\S/.test(afterOnLine);
+    // R5 review nit 2: mid-word cursor where the candidate starts a NEW
+    // word (leading whitespace) instead of completing the fragment the
+    // cursor split — the line is left with a truncated, dangling fragment
+    // ("alo") ahead of the candidate's own word, so scoring that word's
+    // rhyme as if "alo" flowed into it ("alo and cold" "rhyming") is
+    // wrong. "Mid-word" has to mean the trailing fragment ISN'T already a
+    // finished word itself (e.g. "walked" before "home" is a completely
+    // ordinary word boundary, even though smartJoinCompletion also adds a
+    // space there) — isKnownEnglishWord is the same dictionary
+    // smartJoinCompletion itself uses to tell the two apart. No Hebrew
+    // dictionary exists to make the same call there (smartJoinCompletion's
+    // own Hebrew heuristics have the documented same blind spot), so this
+    // is English-only; TODO(R5 review): Hebrew dangling-fragment detection
+    // skipped, no simple safe rule without a wordlist.
+    const trailingFragment = /[\p{L}\p{M}']+$/u.exec(before)?.[0] ?? "";
+    const fragmentIsUnfinishedWord =
+      opts.mode === "completion" &&
+      opts.target.lang === "en" &&
+      trailingFragment.length > 0 &&
+      !isKnownEnglishWord(trailingFragment.toLowerCase());
+    const leavesDanglingFragment = fragmentIsUnfinishedWord && /^\s/.test(text);
+
+    let rhyme: RankedLineCandidate["rhyme"];
+    let rhymeOk: boolean;
+    if (hasAfterCursorWord) {
+      rhyme = "none";
+      rhymeOk = true;
+    } else if (leavesDanglingFragment) {
+      rhyme = "none";
+      rhymeOk = !opts.target.rhymeWith;
+    } else {
+      rhyme = opts.target.rhymeWith
+        ? rhymes(endWord, opts.target.rhymeWith, opts.target.lang)
+        : "none";
+      rhymeOk = !opts.target.rhymeWith || rhyme !== "none";
+    }
+
+    return {
+      text,
+      rhyme,
+      syllables,
+      passes: rhymeOk && syllableOk,
+      fitHint: null,
+      rhymeOk,
+      syllableOk,
+    };
+  });
+
+  const ranked = [...scored].sort((a, b) => {
+    const byRhyme = RHYME_RANK[a.rhyme] - RHYME_RANK[b.rhyme];
+    if (byRhyme !== 0) return byRhyme;
+    return (
+      syllableDistance(a.syllables, opts.target.syllables) -
+      syllableDistance(b.syllables, opts.target.syllables)
+    );
+  });
+
+  const passing = ranked.filter((c) => c.passes);
+  if (passing.length > 0) {
+    return { candidates: passing.slice(0, 3), fitHint: null };
+  }
+
+  // R5 review #5: every candidate failed — keep up to 3 best-ranked ones
+  // (instead of just the single best) so cycling still has something to
+  // offer, each flagged with the target IT actually missed rather than
+  // all borrowing the top candidate's hint.
+  const kept = ranked.slice(0, 3).map((c) => ({
+    text: c.text,
+    rhyme: c.rhyme,
+    syllables: c.syllables,
+    passes: c.passes,
+    fitHint: lineFitHint({
+      rhymeOk: c.rhymeOk,
+      syllableOk: c.syllableOk,
+      hasRhymeTarget: !!opts.target.rhymeWith,
+    }),
+  }));
+  return { candidates: kept, fitHint: kept[0]?.fitHint ?? null };
+}
+
+function candidatesInstruction(hebrew: boolean, n: number): string {
+  return hebrew
+    ? `\nהחזר בדיוק ${n} מועמדות שונות באופן משמעותי במערך "candidates" — כל אחת שורה שלמה ועצמאית (לא ניסוחים שונים לאותו משפט), בלי לחזור על הקידומת שהוקלדה. לכל מועמדת ציין את המילה האחרונה שלה כ-"endWord", ואם ניתנה מטרת חריזה למעלה, ציין את המילה שהתכוונת להתחרז איתה כ-"intendedRhyme".`
+    : `\nReturn exactly ${n} meaningfully different candidates in the "candidates" array — each a complete, independent single line (not variations of the same wording), with no repeated typed prefix. For each, give its last word as "endWord", and if a rhyme target was given above, name the word you aimed to rhyme with as "intendedRhyme".`;
+}
+
+// buildLyricsSuggestionPrompt's system/prompt, plus the instruction asking
+// for several candidates instead of one line — used only by the structured
+// (generateObject) candidate path, so buildLyricsSuggestionPrompt itself
+// stays exactly as every existing caller (the streaming fallback, the eval
+// runner, ai-cli.ts) already expects it.
+export function buildLyricsCandidatesPrompt(
+  input: LyricsSuggestionInput,
+  n = 3,
+): { system: string; prompt: string } {
+  const { system, prompt } = buildLyricsSuggestionPrompt(input);
+  const hebrew = detectHebrewContext(input);
+  return { system: system + candidatesInstruction(hebrew, n), prompt };
+}
+
+// Null when there's nothing to cycle through (0 or 1 candidate) — the UI
+// hides the "1/3"-style indicator in that case instead of showing "1/1".
+export function candidateIndicatorLabel(
+  index: number,
+  total: number,
+): string | null {
+  if (total <= 1) return null;
+  return `${index + 1}/${total}`;
+}
+
+// Alt+]/Alt+[ cycling, wrapping at both ends. `total <= 0` can't happen for
+// a real candidate list (callers only show the indicator/allow cycling once
+// there's at least one), but returns 0 rather than NaN/dividing by zero.
+export function cycleCandidateIndex(
+  index: number,
+  total: number,
+  direction: 1 | -1,
+): number {
+  if (total <= 0) return 0;
+  return (((index + direction) % total) + total) % total;
+}
+
+// The compact visible label taught next to the "1/3" badge — the overlay
+// only renders it when the badge itself is showing (2+ candidates), so
+// this doesn't need its own total/zero handling.
+export function cycleShortcutLabel(isMac: boolean): string {
+  return isMac ? "⌥]" : "Alt+]";
+}
+
+function cycleShortcutSpoken(isMac: boolean): string {
+  return isMac ? "Option+]" : "Alt+]";
+}
+
+function capitalize(s: string): string {
+  return s.length ? s[0].toUpperCase() + s.slice(1) : s;
+}
+
+// The complete sentence the candidate badge's aria-live region speaks —
+// "2 of 3" rather than the visible "2/3" (a slash reads inconsistently
+// across screen readers), the real fitHint instead of a hard-coded "may
+// not rhyme", and the cycle shortcut only when there's actually something
+// to cycle to (total > 1) — so nothing is spoken that isn't true.
+export function candidateAnnouncement(opts: {
+  index: number;
+  total: number;
+  text: string;
+  fitHint: LineFitHint | null;
+  isMac: boolean;
+  // R5 review nit: the shortcut is only worth teaching the first time a
+  // candidate set appears — repeating it on every cycle is noise once the
+  // writer already knows the key. Defaults to true (the prior, always-on
+  // behavior) so other callers that don't care about this still get it.
+  includeShortcut?: boolean;
+}): string {
+  const canCycle = opts.total > 1;
+  let out = canCycle
+    ? `Suggestion ${opts.index + 1} of ${opts.total}: ${opts.text}`
+    : `Suggestion: ${opts.text}`;
+  if (opts.fitHint) out += `. ${capitalize(opts.fitHint)}.`;
+  if (canCycle && (opts.includeShortcut ?? true)) {
+    // A period must separate the suggestion/hint from the shortcut
+    // sentence ("... cold. Alt+] for the next suggestion."), but never a
+    // double one when the text or hint already supplied it.
+    if (!/[.!?]$/.test(out)) out += ".";
+    out += ` ${cycleShortcutSpoken(opts.isMac)} for the next suggestion.`;
+  }
+  return out;
+}
+
+// ─── R5 review #5 / nits: candidate-set state as a pure reducer ───────────
+// LyricsAiOverlay has no React testing harness in this repo (vitest runs in
+// a plain node environment, no jsdom) — so the cycle/hint/shortcut-
+// announcement state transitions live here as plain data transforms the
+// overlay calls into useState, rather than inline setState calls that could
+// only ever be exercised by clicking through a real browser.
+
+export interface CandidateSetState {
+  // Best-first, same order rankLineCandidates returned.
+  candidates: string[];
+  // Aligned 1:1 with `candidates` — candidates[i]'s hint, or null if it
+  // passed validation.
+  fitHints: (LineFitHint | null)[];
+  index: number;
+  // Whether the NEXT announcement for this set should include the cycle
+  // shortcut sentence — true only until the writer has heard it once.
+  announceShortcut: boolean;
+}
+
+export const EMPTY_CANDIDATE_SET: CandidateSetState = {
+  candidates: [],
+  fitHints: [],
+  index: 0,
+  announceShortcut: false,
+};
+
+// A single candidate (the completion streaming fallback, or next_word's
+// "first option" slot) — never anything to cycle to, so the shortcut is
+// never queued.
+export function singleCandidateSet(text: string): CandidateSetState {
+  return {
+    candidates: [text],
+    fitHints: [null],
+    index: 0,
+    announceShortcut: false,
+  };
+}
+
+// Turns a fresh rankLineCandidates() result into cycle-ready state: index
+// reset to 0, and the discoverability shortcut queued for its first
+// announcement only when there's actually 2+ candidates to cycle through.
+// Callers should only call this when `result.candidates` is non-empty —
+// an empty/stale result means "leave whatever's showing alone, or go
+// idle", not "replace it with an empty set" (see EMPTY_CANDIDATE_SET).
+export function applyRankedCandidates(
+  result: RankLineCandidatesResult,
+): CandidateSetState {
+  return {
+    candidates: result.candidates.map((c) => c.text),
+    fitHints: result.candidates.map((c) => c.fitHint),
+    index: 0,
+    announceShortcut: result.candidates.length > 1,
+  };
+}
+
+// Alt+]/Alt+[ cycling: wraps via cycleCandidateIndex, and clears the
+// one-time shortcut flag (it was already spoken when this set first
+// appeared). A no-op (same reference back) when there's nothing to cycle.
+export function cycleCandidateSet(
+  state: CandidateSetState,
+  direction: 1 | -1,
+): CandidateSetState {
+  if (state.candidates.length <= 1) return state;
+  return {
+    ...state,
+    index: cycleCandidateIndex(state.index, state.candidates.length, direction),
+    announceShortcut: false,
+  };
+}
+
+// The hint for whichever candidate is CURRENTLY shown — changes as the
+// writer cycles, unlike the top-level RankLineCandidatesResult.fitHint
+// (which always mirrors candidates[0]).
+export function currentCandidateHint(
+  state: CandidateSetState,
+): LineFitHint | null {
+  return state.fitHints[state.index] ?? null;
+}
+
+// Whether a keydown event is just a modifier being pressed on its own (e.g.
+// the Option/Alt key down before the writer presses the bracket). Callers
+// must return early on this rather than falling through to "any key
+// dismisses the suggestion" — otherwise Alt+]/Alt+[ can never be pressed,
+// since the Alt keydown itself arrives first and dismisses before ] does.
+export function isModifierOnlyKey(key: string): boolean {
+  return (
+    key === "Alt" ||
+    key === "AltGraph" ||
+    key === "Shift" ||
+    key === "Control" ||
+    key === "Meta"
+  );
+}
+
+// Whether a keydown event is the Alt+]/Alt+[ cycle shortcut, and which
+// direction. Matches on e.code (the physical key, BracketRight/BracketLeft)
+// rather than e.key, because Option is a character modifier on macOS: a US
+// layout reports e.key as a typographic quote for Option+]/Option+[, and
+// other layouts (Hebrew, etc.) report yet other characters from the same
+// physical keys. AltGr (ctrlKey + altKey) and any other modifier combo must
+// not trigger — only a bare Alt. Consequence (see LyricsTab.tsx's
+// onKeyDown): while 2+ candidates are showing, this intercepts the keys
+// that would otherwise type a typographic quote on a US Mac layout — the
+// writer can't type one until the candidate set is gone.
+export function lyricsCycleDirection(e: {
+  key?: string;
+  code: string;
+  altKey: boolean;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+}): 1 | -1 | 0 {
+  if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return 0;
+  if (e.code === "BracketRight") return 1;
+  if (e.code === "BracketLeft") return -1;
+  return 0;
 }
 
 // Next word wins right after a finished word (cursor follows whitespace), or

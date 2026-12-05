@@ -4,10 +4,12 @@ const {
   streamLyricsSuggestionMock,
   generateNextWordOptionsMock,
   generatePopupSuggestionsMock,
+  generateLyricsLineCandidatesMock,
 } = vi.hoisted(() => ({
   streamLyricsSuggestionMock: vi.fn(),
   generateNextWordOptionsMock: vi.fn(),
   generatePopupSuggestionsMock: vi.fn(),
+  generateLyricsLineCandidatesMock: vi.fn(),
 }));
 
 vi.mock("../src/lib/ai", async () => {
@@ -18,10 +20,12 @@ vi.mock("../src/lib/ai", async () => {
     streamLyricsSuggestion: streamLyricsSuggestionMock,
     generateNextWordOptions: generateNextWordOptionsMock,
     generatePopupSuggestions: generatePopupSuggestionsMock,
+    generateLyricsLineCandidates: generateLyricsLineCandidatesMock,
   };
 });
 
 import {
+  COMPLETION_CANDIDATES_TIMEOUT_MS,
   LruCache,
   createDebouncer,
   shouldRunRequest,
@@ -32,6 +36,7 @@ import {
   requestStreamSuggestion,
   requestNextWordOptions,
   requestPopupSuggestions,
+  requestLyricsLineCandidates,
   timeoutMessage,
   TimeoutError,
   type RunSignature,
@@ -56,6 +61,7 @@ beforeEach(() => {
   streamLyricsSuggestionMock.mockReset();
   generateNextWordOptionsMock.mockReset();
   generatePopupSuggestionsMock.mockReset();
+  generateLyricsLineCandidatesMock.mockReset();
 });
 
 // ── Debounce ─────────────────────────────────────────────────────────────────
@@ -532,13 +538,104 @@ describe("requestNextWordOptions", () => {
   });
 });
 
-describe("requestPopupSuggestions", () => {
+describe("requestLyricsLineCandidates", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  it("returns the result and caches it", async () => {
+    generateLyricsLineCandidatesMock.mockResolvedValue({
+      candidates: [{ text: "world", endWord: "world" }],
+    });
+    const cache = new LruCache<
+      string,
+      Awaited<ReturnType<typeof generateLyricsLineCandidatesMock>>
+    >(50);
+
+    const result = await requestLyricsLineCandidates({
+      aiConfig: cfg,
+      cacheMode: "next_line",
+      system: "sys",
+      prompt: "prompt",
+      cache,
+    });
+
+    expect(result.status).toBe("ok");
+    expect(generateLyricsLineCandidatesMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves identical requests from cache without calling the AI again", async () => {
+    generateLyricsLineCandidatesMock.mockResolvedValue({
+      candidates: [{ text: "world", endWord: "world" }],
+    });
+    const cache = new LruCache<
+      string,
+      Awaited<ReturnType<typeof generateLyricsLineCandidatesMock>>
+    >(50);
+
+    await requestLyricsLineCandidates({
+      aiConfig: cfg,
+      cacheMode: "next_line",
+      system: "sys",
+      prompt: "prompt",
+      cache,
+    });
+    await requestLyricsLineCandidates({
+      aiConfig: cfg,
+      cacheMode: "next_line",
+      system: "sys",
+      prompt: "prompt",
+      cache,
+    });
+
+    expect(generateLyricsLineCandidatesMock).toHaveBeenCalledTimes(1);
+  });
+
+  // A stale response: the caller aborts (e.g. a new keystroke superseded
+  // this request) before the mocked call resolves — requestCachedObject
+  // must report "aborted"/"timeout" rather than resolving with whatever
+  // the (now-stale) call eventually returns, the same contract next_word
+  // and popup already have.
+  it("reports status 'aborted' when the caller's signal fires before the call resolves", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    generateLyricsLineCandidatesMock.mockImplementation(
+      (
+        _cfg: AIConfig,
+        _system: string,
+        _prompt: string,
+        signal: AbortSignal,
+      ) => {
+        capturedSignal = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            const err = new Error("stale request superseded");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      },
+    );
+    const cache = new LruCache<string, unknown>(50);
+    const controller = new AbortController();
+
+    const promise = requestLyricsLineCandidates({
+      aiConfig: cfg,
+      cacheMode: "next_line",
+      system: "sys",
+      prompt: "prompt",
+      signal: controller.signal,
+      cache,
+    });
+
+    controller.abort();
+    const result = await promise;
+
+    expect(result).toEqual({ status: "aborted" });
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
   it("reports status 'timeout' after the 8s overall timeout elapses", async () => {
     let capturedSignal: AbortSignal | undefined;
-    generatePopupSuggestionsMock.mockImplementation(
+    generateLyricsLineCandidatesMock.mockImplementation(
       (
         _cfg: AIConfig,
         _system: string,
@@ -557,10 +654,92 @@ describe("requestPopupSuggestions", () => {
     );
     const cache = new LruCache<string, unknown>(50);
 
+    const promise = requestLyricsLineCandidates({
+      aiConfig: cfg,
+      cacheMode: "next_line",
+      system: "sys",
+      prompt: "prompt",
+      cache,
+    });
+
+    await vi.advanceTimersByTimeAsync(8000);
+    const result = await promise;
+
+    expect(result).toEqual({ status: "timeout" });
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  // R5 review nit: completion needs to fail fast into the streaming
+  // fallback rather than wait the full 8s object timeout.
+  it("honors a shorter per-call timeoutMs (e.g. completion's 5s) instead of the 8s default", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    generateLyricsLineCandidatesMock.mockImplementation(
+      (
+        _cfg: AIConfig,
+        _system: string,
+        _prompt: string,
+        signal: AbortSignal,
+      ) => {
+        capturedSignal = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      },
+    );
+    const cache = new LruCache<string, unknown>(50);
+
+    const promise = requestLyricsLineCandidates({
+      aiConfig: cfg,
+      cacheMode: "completion",
+      system: "sys",
+      prompt: "prompt",
+      cache,
+      timeoutMs: COMPLETION_CANDIDATES_TIMEOUT_MS,
+    });
+
+    await vi.advanceTimersByTimeAsync(5000);
+    const result = await promise;
+
+    expect(result).toEqual({ status: "timeout" });
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+});
+
+describe("requestPopupSuggestions", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("reports status 'timeout' after the 8s overall timeout elapses", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    generatePopupSuggestionsMock.mockImplementation(
+      (
+        _cfg: AIConfig,
+        _system: string,
+        _prompt: string,
+        _enabledModes: unknown,
+        signal: AbortSignal,
+      ) => {
+        capturedSignal = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      },
+    );
+    const cache = new LruCache<string, unknown>(50);
+
     const promise = requestPopupSuggestions({
       aiConfig: cfg,
       system: "sys",
       prompt: "prompt",
+      enabledModes: ["completion"],
       cache,
     });
 
@@ -584,12 +763,14 @@ describe("requestPopupSuggestions", () => {
       aiConfig: cfg,
       system: "sys",
       prompt: "prompt",
+      enabledModes: ["completion"],
       cache,
     });
     await requestPopupSuggestions({
       aiConfig: cfg,
       system: "sys",
       prompt: "prompt",
+      enabledModes: ["completion"],
       cache,
     });
 

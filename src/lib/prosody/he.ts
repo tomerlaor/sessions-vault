@@ -182,7 +182,14 @@ export function rhymes(a: string, b: string): "perfect" | "slant" | "none" {
 
   const lastA = bareA.slice(-1);
   const lastB = bareB.slice(-1);
+  // R5 review: a shared final letter used to badge as "slant" on its own —
+  // too loose, since any two words ending in the same common consonant
+  // (e.g. ר) would badge as rhyming. A final letter that also matches the
+  // one before it already returned "perfect" above via rhymeKey's default
+  // last-2-letters fallback, so the only case left worth keeping here is
+  // the deliberately weak single-letter suffixes (ה/ך/ם/ן) — those are
+  // common enough grammatical endings (he-suffix, infinitive, plural) that
+  // writers do treat them as a loose rhyme.
   if (lastA === lastB && WEAK_SINGLE_SUFFIXES.has(lastA)) return "slant";
-  if (lastA === lastB) return "slant";
   return "none";
 }

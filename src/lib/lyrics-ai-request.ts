@@ -7,8 +7,9 @@ import {
   streamLyricsSuggestion,
   generateNextWordOptions,
   generatePopupSuggestions,
+  generateLyricsLineCandidates,
   nextWordOptionsSchema,
-  popupSuggestionsSchema,
+  type LyricsLineCandidatesResult,
 } from "./ai";
 import { isLocalProvider } from "./lyrics-privacy";
 import type { TraceContext } from "./ai-trace";
@@ -197,6 +198,13 @@ type RequestOutcome<T> =
 
 const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 5000;
 const DEFAULT_OBJECT_TIMEOUT_MS = 8000;
+// R5 review nit: completion fires on every keystroke pause, so it can't
+// afford the full 8s before falling back to streaming — recorded eval
+// numbers for Haiku 5.5 were a 1.6s mean / 3.3s p95, so 5s comfortably
+// covers the typical case while still failing fast. next_line/alternative
+// are deliberate, one-off actions (finishing a line / selecting text), so
+// they keep the full 8s.
+export const COMPLETION_CANDIDATES_TIMEOUT_MS = 5000;
 
 // A cache hit never calls buildProvider (ai.ts), so it never gets the
 // provider/locality/requestModel fields that make NOT NULL columns in
@@ -350,7 +358,9 @@ async function requestCachedObject<T>(
 }
 
 export type NextWordOptionsResult = z.infer<typeof nextWordOptionsSchema>;
-export type PopupSuggestionsResult = z.infer<typeof popupSuggestionsSchema>;
+export type PopupSuggestionsResult = Awaited<
+  ReturnType<typeof generatePopupSuggestions>
+>;
 
 export function requestNextWordOptions(params: {
   aiConfig: AIConfig;
@@ -373,14 +383,61 @@ export function requestPopupSuggestions(params: {
   aiConfig: AIConfig;
   system: string;
   prompt: string;
+  // R5: the popup's schema only allows these modes (ai.ts's
+  // buildPopupSuggestionsSchema) — kept out of the cache key on purpose,
+  // same as before: buildLyricsPopupPrompt's own instructions text already
+  // varies with enabledModes, so system/prompt already change together
+  // with it.
+  enabledModes: LyricSuggestionMode[];
   signal?: AbortSignal;
   cache: LruCache<string, PopupSuggestionsResult>;
   timeoutMs?: number;
   trace?: TraceContext;
 }): Promise<RequestOutcome<PopupSuggestionsResult>> {
+  const { enabledModes, ...rest } = params;
+  return requestCachedObject({
+    ...rest,
+    cacheMode: "popup",
+    call: (cfg, system, prompt, signal, options) =>
+      generatePopupSuggestions(
+        cfg,
+        system,
+        prompt,
+        enabledModes,
+        signal,
+        options,
+      ),
+  });
+}
+
+export type LyricsLineCandidatesCacheResult = LyricsLineCandidatesResult;
+
+// R5: completion/next_line/alternative's multi-candidate structured call,
+// cached/timed/aborted the same way as the other object requests above.
+// Sanitizing, validating and ranking the raw candidates into what's shown
+// happens one layer up (lyrics-ai.ts's rankLineCandidates), not here — this
+// stays a thin, generic cache+abort wrapper like its next_word/popup
+// siblings.
+export function requestLyricsLineCandidates(params: {
+  aiConfig: AIConfig;
+  cacheMode: string; // the suggestion mode — part of the cache key
+  system: string;
+  prompt: string;
+  signal?: AbortSignal;
+  cache: LruCache<string, LyricsLineCandidatesCacheResult>;
+  timeoutMs?: number;
+  trace?: TraceContext;
+}): Promise<RequestOutcome<LyricsLineCandidatesCacheResult>> {
   return requestCachedObject({
     ...params,
-    cacheMode: "popup",
-    call: generatePopupSuggestions,
+    call: (cfg, system, prompt, signal, options) =>
+      generateLyricsLineCandidates(
+        cfg,
+        system,
+        prompt,
+        signal,
+        undefined,
+        options,
+      ),
   });
 }

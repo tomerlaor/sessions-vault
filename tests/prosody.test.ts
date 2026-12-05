@@ -126,6 +126,13 @@ describe("rhymes (he)", () => {
   it("rejects unrelated words", () => {
     expect(rhymes("שלום", "מכונית", "he")).toBe("none");
   });
+
+  // R5 review: a single shared final consonant with nothing else alike is
+  // too weak to badge as a rhyme — "הדלת" and "פרידות" share only a final
+  // ת, with no shared preceding sound.
+  it("rejects two words that share only a final consonant with no other similarity", () => {
+    expect(rhymes("הדלת", "פרידות", "he")).toBe("none");
+  });
 });
 
 describe("cleanLine", () => {
