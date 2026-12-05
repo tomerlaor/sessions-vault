@@ -25,6 +25,7 @@ vi.mock("../src/lib/ai", async () => {
 });
 
 import {
+  COMPLETION_CANDIDATES_TIMEOUT_MS,
   LruCache,
   createDebouncer,
   shouldRunRequest,
@@ -662,6 +663,45 @@ describe("requestLyricsLineCandidates", () => {
     });
 
     await vi.advanceTimersByTimeAsync(8000);
+    const result = await promise;
+
+    expect(result).toEqual({ status: "timeout" });
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  // R5 review nit: completion needs to fail fast into the streaming
+  // fallback rather than wait the full 8s object timeout.
+  it("honors a shorter per-call timeoutMs (e.g. completion's 5s) instead of the 8s default", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    generateLyricsLineCandidatesMock.mockImplementation(
+      (
+        _cfg: AIConfig,
+        _system: string,
+        _prompt: string,
+        signal: AbortSignal,
+      ) => {
+        capturedSignal = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      },
+    );
+    const cache = new LruCache<string, unknown>(50);
+
+    const promise = requestLyricsLineCandidates({
+      aiConfig: cfg,
+      cacheMode: "completion",
+      system: "sys",
+      prompt: "prompt",
+      cache,
+      timeoutMs: COMPLETION_CANDIDATES_TIMEOUT_MS,
+    });
+
+    await vi.advanceTimersByTimeAsync(5000);
     const result = await promise;
 
     expect(result).toEqual({ status: "timeout" });

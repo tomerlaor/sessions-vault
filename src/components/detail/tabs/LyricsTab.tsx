@@ -559,6 +559,11 @@ function LyricsTab(
                   return;
                 }
 
+                // While 2+ candidates are showing, Option+[/Option+] (which
+                // type typographic quotes on a US Mac keyboard layout) are
+                // intercepted here for cycling and can't be typed; any
+                // other key falls through to dismissSuggestion() below and
+                // then types normally.
                 const cycleDir = lyricsCycleDirection(e);
                 if (cycleDir && overlayRef.current?.hasSuggestion()) {
                   // R5: Alt+]/Alt+[ cycle through the current suggestion's

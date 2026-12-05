@@ -24,6 +24,7 @@ import {
 } from "../../../db/queries/lyrics-ai";
 import { generateStyleSummary, resolveFeatureConfig } from "../../../lib/ai";
 import {
+  applyRankedCandidates,
   buildLyricsCandidatesPrompt,
   buildLyricsSuggestionPrompt,
   buildLyricsPopupPrompt,
@@ -31,12 +32,15 @@ import {
   candidateAnnouncement,
   candidateIndicatorLabel,
   chorusMirrorLine,
+  currentCandidateHint,
+  cycleCandidateSet,
   cycleShortcutLabel,
   computeCandidateTarget,
-  cycleCandidateIndex,
+  detectHebrewContext,
   determineSuggestionMode,
+  EMPTY_CANDIDATE_SET,
   isHebrew,
-  type LineFitHint,
+  type CandidateSetState,
   lyricsInlinePromptId,
   lyricsPopupPromptId,
   nextWordOptionsPromptId,
@@ -44,6 +48,7 @@ import {
   PROMPT_VERSION,
   rankLineCandidates,
   sanitizePopupSuggestions,
+  singleCandidateSet,
   verifyNextWordRhymes,
 } from "../../../lib/lyrics-ai";
 import { smartJoinCompletion } from "../../../lib/lyrics-join";
@@ -53,6 +58,7 @@ import {
   trimRepeatedTail,
 } from "../../../lib/lyrics-sanitize";
 import {
+  COMPLETION_CANDIDATES_TIMEOUT_MS,
   LruCache,
   createDebouncer,
   shouldRunRequest,
@@ -191,14 +197,16 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     );
     // R5: completion/next_line/alternative's validated/ranked candidates
     // (best first). `currentSuggestion`/`ghostText` always mirror
-    // `candidates[candidateIndex]` for these modes — kept as separate
-    // state (rather than derived at render time) so handleAccept/Tab can
-    // read a single `currentSuggestion` the same way it already does for
-    // next_word. Empty/length-1 means "nothing to cycle" — the "1/3"
-    // indicator and Alt+]/Alt+[ are no-ops in that case.
-    const [candidates, setCandidates] = useState<string[]>([]);
-    const [candidateIndex, setCandidateIndex] = useState(0);
-    const [fitHint, setFitHint] = useState<LineFitHint | null>(null);
+    // `candidateSet.candidates[candidateSet.index]` for these modes — kept
+    // as separate state (rather than derived at render time) so
+    // handleAccept/Tab can read a single `currentSuggestion` the same way
+    // it already does for next_word. Empty/length-1 means "nothing to
+    // cycle" — the "1/3" indicator and Alt+]/Alt+[ are no-ops in that case.
+    // The set's transitions (apply/cycle/clear) are a pure reducer in
+    // lyrics-ai.ts, unit-tested there — this repo has no React testing
+    // harness to exercise them as real setState calls.
+    const [candidateSet, setCandidateSet] =
+      useState<CandidateSetState>(EMPTY_CANDIDATE_SET);
     const [currentMode, setCurrentMode] = useState<LyricSuggestionMode | null>(
       null,
     );
@@ -361,9 +369,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       if (!cfg.enabled || !aiConfig || project.aiOptOut) {
         setGhostText("");
         setCurrentSuggestion(null);
-        setCandidates([]);
-        setCandidateIndex(0);
-        setFitHint(null);
+        setCandidateSet(EMPTY_CANDIDATE_SET);
         setStatus("idle");
         return;
       }
@@ -394,9 +400,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         if (isBlankContext(draft)) {
           setGhostText("");
           setCurrentSuggestion(null);
-          setCandidates([]);
-          setCandidateIndex(0);
-          setFitHint(null);
+          setCandidateSet(EMPTY_CANDIDATE_SET);
           setPopupItems([]);
           setStatus("idle");
           return;
@@ -441,9 +445,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           // Several candidates (one rhyming), shown in the suggestion list.
           setGhostText("");
           setCurrentSuggestion(null);
-          setCandidates([]);
-          setCandidateIndex(0);
-          setFitHint(null);
+          setCandidateSet(EMPTY_CANDIDATE_SET);
           setPopupItems([]);
           setStatus("loading");
           try {
@@ -603,7 +605,12 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           // alternative have no such fallback — they're triggered on a
           // deliberate action (finishing a line / selecting text), not on
           // every keystroke, so a plain error is the right outcome.
-          const hebrew = isHebrew(draft || currentLine);
+          // R5 review nit: matches exactly what buildLyricsCandidatesPrompt
+          // itself uses to pick the language (detectHebrewContext falls
+          // back to songContext/title on an empty draft) — isHebrew(draft
+          // || currentLine) could disagree with the prompt actually sent,
+          // leaving the span's lang/promptId wrong for an empty Hebrew draft.
+          const hebrew = detectHebrewContext(baseInput);
           const { store, salt } = await getActiveTraceStore();
           const allow = chorusMirrorLine(
             draft,
@@ -686,9 +693,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               suggestion = trimRepeatedTail(suggestion, afterCursor);
             }
             if (suggestion) {
-              setCandidates([suggestion]);
-              setCandidateIndex(0);
-              setFitHint(null);
+              setCandidateSet(singleCandidateSet(suggestion));
               setGhostText(suggestion);
               setCurrentSuggestion(suggestion);
               setStatus("ready");
@@ -706,9 +711,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
 
           setGhostText("");
           setCurrentSuggestion(null);
-          setCandidates([]);
-          setCandidateIndex(0);
-          setFitHint(null);
+          setCandidateSet(EMPTY_CANDIDATE_SET);
           setStatus("loading");
           try {
             const candidateInput = { ...baseInput, mode };
@@ -736,6 +739,14 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                   prompt,
                   signal,
                   cache: lineCandidatesCache,
+                  // R5 review nit: completion fires on every keystroke
+                  // pause and needs to fail fast into the streaming
+                  // fallback; next_line/alternative are one-off actions
+                  // and keep the default (8s).
+                  timeoutMs:
+                    mode === "completion"
+                      ? COMPLETION_CANDIDATES_TIMEOUT_MS
+                      : undefined,
                   trace: ctx,
                 });
               },
@@ -766,6 +777,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               {
                 mode,
                 textBeforeCursor: lineTextBeforeCursor,
+                textAfterCursor: currentLine.slice(lineTextBeforeCursor.length),
                 lyrics: draft,
                 allow,
                 target,
@@ -773,12 +785,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             );
 
             if (ranked.candidates.length > 0) {
-              const texts = ranked.candidates.map((c) => c.text);
-              setCandidates(texts);
-              setCandidateIndex(0);
-              setFitHint(ranked.fitHint);
-              setGhostText(texts[0]);
-              setCurrentSuggestion(texts[0]);
+              const nextSet = applyRankedCandidates(ranked);
+              setCandidateSet(nextSet);
+              setGhostText(nextSet.candidates[0]);
+              setCurrentSuggestion(nextSet.candidates[0]);
               setStatus("ready");
               lastSignatureRef.current = signature;
               return;
@@ -890,9 +900,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         onInsert(toInsert, mode);
         setGhostText("");
         setCurrentSuggestion(null);
-        setCandidates([]);
-        setCandidateIndex(0);
-        setFitHint(null);
+        setCandidateSet(EMPTY_CANDIDATE_SET);
         setStatus("idle");
         setPopupItems([]);
 
@@ -929,9 +937,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       async (text: string, mode: LyricSuggestionMode) => {
         setGhostText("");
         setCurrentSuggestion(null);
-        setCandidates([]);
-        setCandidateIndex(0);
-        setFitHint(null);
+        setCandidateSet(EMPTY_CANDIDATE_SET);
         setStatus("idle");
         setPopupItems([]);
 
@@ -966,19 +972,64 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
 
     const cycleCandidate = useCallback(
       (direction: 1 | -1): boolean => {
-        if (cfg.mode !== "inline" || candidates.length <= 1) return false;
-        const next = cycleCandidateIndex(
-          candidateIndex,
-          candidates.length,
-          direction,
-        );
-        setCandidateIndex(next);
-        setGhostText(candidates[next]);
-        setCurrentSuggestion(candidates[next]);
+        if (cfg.mode !== "inline" || candidateSet.candidates.length <= 1) {
+          return false;
+        }
+        const next = cycleCandidateSet(candidateSet, direction);
+        setCandidateSet(next);
+        setGhostText(next.candidates[next.index]);
+        setCurrentSuggestion(next.candidates[next.index]);
         return true;
       },
-      [cfg.mode, candidates, candidateIndex],
+      [cfg.mode, candidateSet],
     );
+
+    // Mirrors handleAccept's completion-mode join exactly, so what's shown
+    // as ghost text here is always what Tab/accept would actually insert.
+    const displayGhostText =
+      currentMode === "completion"
+        ? smartJoinCompletion(draft.slice(0, selectionStart), ghostText)
+        : ghostText;
+
+    const showCandidateMeta =
+      cfg.mode === "inline" &&
+      currentMode !== "next_word" &&
+      !!ghostText &&
+      (candidateSet.candidates.length > 1 ||
+        currentCandidateHint(candidateSet) !== null);
+
+    // R5 review nit (a11y): the aria-live region must mount EMPTY and have
+    // its real text set in a follow-up effect — a screen reader can miss
+    // content that's already present the instant the live region itself
+    // appears, since there's no "change" for it to react to. liveRegionRef
+    // tracks whether this particular showing has already gone through that
+    // empty-then-filled sequence, so cycling within an already-mounted
+    // region (where content changes are picked up normally) just updates
+    // the text directly instead of re-blanking it.
+    const liveRegionMountedRef = useRef(false);
+    const [liveAnnouncement, setLiveAnnouncement] = useState("");
+    useEffect(() => {
+      if (!showCandidateMeta) {
+        liveRegionMountedRef.current = false;
+        setLiveAnnouncement("");
+        return;
+      }
+      const sentence = candidateAnnouncement({
+        index: candidateSet.index,
+        total: candidateSet.candidates.length,
+        text: displayGhostText,
+        fitHint: currentCandidateHint(candidateSet),
+        isMac: IS_MAC,
+        includeShortcut: candidateSet.announceShortcut,
+      });
+      if (!liveRegionMountedRef.current) {
+        liveRegionMountedRef.current = true;
+        setLiveAnnouncement("");
+        const id = setTimeout(() => setLiveAnnouncement(sentence), 0);
+        return () => clearTimeout(id);
+      }
+      setLiveAnnouncement(sentence);
+    }, [showCandidateMeta, candidateSet, displayGhostText]);
 
     useImperativeHandle(
       ref,
@@ -996,9 +1047,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           } else {
             setGhostText("");
             setCurrentSuggestion(null);
-            setCandidates([]);
-            setCandidateIndex(0);
-            setFitHint(null);
+            setCandidateSet(EMPTY_CANDIDATE_SET);
             setStatus("idle");
           }
         },
@@ -1067,31 +1116,22 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       );
     }
 
-    // Mirrors handleAccept's completion-mode join exactly, so what's shown
-    // here as ghost text is always what Tab/accept would actually insert.
-    const displayGhostText =
-      currentMode === "completion"
-        ? smartJoinCompletion(draft.slice(0, selectionStart), ghostText)
-        : ghostText;
-
-    // R5: the "1/3"-style cycling indicator and the fit hint — both only
-    // apply to completion/next_line/alternative's ghost text (next_word's
-    // options render as a list below, not as ghost text). null when
-    // there's nothing to say (a single candidate that did pass
-    // validation), so no indicator renders at all in that case.
+    // R5: the "1/3"-style cycling indicator — only for
+    // completion/next_line/alternative's ghost text (next_word's options
+    // render as a list below, not as ghost text). null when there's
+    // nothing to say (a single candidate), so no indicator renders then.
     const candidateLabel =
       currentMode && currentMode !== "next_word"
-        ? candidateIndicatorLabel(candidateIndex, candidates.length)
+        ? candidateIndicatorLabel(
+            candidateSet.index,
+            candidateSet.candidates.length,
+          )
         : null;
     // Whether there's actually something to cycle to — also gates the
     // discoverability shortcut label, so it never appears next to a hidden
     // or single-candidate indicator.
     const canCycleCandidates = candidateLabel !== null;
-    const showCandidateMeta =
-      cfg.mode === "inline" &&
-      currentMode !== "next_word" &&
-      !!ghostText &&
-      (candidateLabel !== null || fitHint !== null);
+    const fitHint = currentCandidateHint(candidateSet);
 
     return (
       <>
@@ -1152,13 +1192,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               aria-atomic="true"
               style={VISUALLY_HIDDEN_STYLE}
             >
-              {candidateAnnouncement({
-                index: candidateIndex,
-                total: candidates.length,
-                text: displayGhostText,
-                fitHint,
-                isMac: IS_MAC,
-              })}
+              {liveAnnouncement}
             </span>
           </div>
         )}
