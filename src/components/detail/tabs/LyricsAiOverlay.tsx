@@ -71,6 +71,8 @@ import {
 import {
   SuggestionOutcomeTracker,
   suggestionId,
+  beginPendingOutcome,
+  applyTagAndRelease,
 } from "../../../lib/ai-trace/outcomes";
 import LyricsCloudConsentModal from "../../shared/LyricsCloudConsentModal";
 import type {
@@ -182,6 +184,12 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     const [pendingOutcomeId, setPendingOutcomeId] = useState<string | null>(
       null,
     );
+    // Ref is the source of truth for "which rejected suggestion the
+    // current tag chip belongs to" — the state value is only for the
+    // click handler render. A second reject within 3s must release the
+    // previous entry, and the callback would otherwise see a stale
+    // pendingOutcomeId.
+    const pendingOutcomeIdRef = useRef<string | null>(null);
 
     const debouncer = useRef(createDebouncer(800)).current;
     const abortControllerRef = useRef<AbortController | null>(null);
@@ -912,13 +920,21 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             }),
           ]);
           setPendingTagEventId(eventId);
-          setPendingOutcomeId(outcomeId);
+          pendingOutcomeIdRef.current = beginPendingOutcome(
+            outcomeTracker,
+            pendingOutcomeIdRef.current,
+            outcomeId,
+          );
+          setPendingOutcomeId(pendingOutcomeIdRef.current);
           setTagChipVisible(true);
           clearTimeout(tagTimerRef.current);
           tagTimerRef.current = setTimeout(() => {
             setTagChipVisible(false);
             setPendingTagEventId(null);
             if (outcomeId) outcomeTracker.release(outcomeId);
+            if (pendingOutcomeIdRef.current === outcomeId) {
+              pendingOutcomeIdRef.current = null;
+            }
             setPendingOutcomeId(null);
           }, 3000);
         }
@@ -1174,12 +1190,14 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                   if (pendingTagEventId)
                     await updateEventTag(pendingTagEventId, tag);
                   if (pendingOutcomeId) {
-                    const record = outcomeTracker.updateTag(
+                    const record = applyTagAndRelease(
+                      outcomeTracker,
                       pendingOutcomeId,
                       tag,
                     );
                     if (record) void recordAiOutcome(record);
                   }
+                  pendingOutcomeIdRef.current = null;
                   setTagChipVisible(false);
                   setPendingTagEventId(null);
                   setPendingOutcomeId(null);

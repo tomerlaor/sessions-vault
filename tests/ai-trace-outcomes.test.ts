@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import {
   SuggestionOutcomeTracker,
   suggestionId,
+  beginPendingOutcome,
+  applyTagAndRelease,
 } from "../src/lib/ai-trace/outcomes";
 
 describe("suggestionId", () => {
@@ -319,5 +321,49 @@ describe("SuggestionOutcomeTracker", () => {
     expect(minimalRecord?.outcome).toBe("dismissed");
     // Minimal mode has no tag chip — updateTag must not silently promote it.
     expect(tracker.updateTag(minimalId, "wrong_vibe")).toBeNull();
+  });
+
+  it("settledIds is capped: oldest decided ids are evicted once the limit is reached", () => {
+    const tracker = new SuggestionOutcomeTracker(() => 0, 3);
+    const ids = [0, 1, 2, 3].map((i) => {
+      const id = tracker.show("span", i);
+      tracker.decide(id, "accepted");
+      return id;
+    });
+    expect(tracker.settledCount()).toBe(3);
+    expect(tracker.isSettled(ids[0])).toBe(false);
+    expect(tracker.isSettled(ids[1])).toBe(true);
+    expect(tracker.isSettled(ids[2])).toBe(true);
+    expect(tracker.isSettled(ids[3])).toBe(true);
+  });
+
+  it("a second reject within the tag-chip window releases the first chip's tracker entry", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    const first = tracker.show("span-a", 0, 0);
+    tracker.decide(first, "rejected", 10);
+    const second = tracker.show("span-b", 0, 0);
+    tracker.decide(second, "rejected", 20);
+
+    // Starting a new chip must drop the first entry so it is not orphaned.
+    expect(beginPendingOutcome(tracker, first, second)).toBe(second);
+    expect(tracker.updateTag(first, "too_cheesy")).toBeNull();
+    expect(tracker.updateTag(second, "too_cheesy")?.tag).toBe("too_cheesy");
+  });
+
+  it("a tag-chip click applies the tag and then releases the entry", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    const id = tracker.show("span-1", 0, 0);
+    tracker.decide(id, "rejected", 10);
+
+    const record = applyTagAndRelease(tracker, id, "too_cheesy");
+    expect(record?.tag).toBe("too_cheesy");
+    expect(record?.outcome).toBe("rejected");
+    // Released: a later tag click cannot find the entry, but the id
+    // stays settled so show() cannot reopen it.
+    expect(tracker.updateTag(id, "wrong_vibe")).toBeNull();
+    expect(applyTagAndRelease(tracker, id, "wrong_vibe")).toBeNull();
+    expect(tracker.isSettled(id)).toBe(true);
+    tracker.show("span-1", 0, 20);
+    expect(tracker.expireOpen(30)).toEqual([]);
   });
 });

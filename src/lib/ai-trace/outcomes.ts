@@ -8,6 +8,12 @@ import type { OutcomeKind, OutcomeRecord } from "./types";
 
 export type Clock = () => number;
 
+// Caps how many decided suggestion ids we remember so a long session
+// cannot grow the set without bound (Engineer review of #140). Oldest
+// ids are evicted first; an evicted id could in theory be re-shown,
+// which is acceptable at this scale.
+export const SETTLED_IDS_MAX = 2000;
+
 export function suggestionId(spanId: string, candidateIndex: number): string {
   return `${spanId}:${candidateIndex}`;
 }
@@ -39,7 +45,10 @@ export class SuggestionOutcomeTracker {
   // review of #140).
   private readonly settledIds = new Set<string>();
 
-  constructor(private readonly clock: Clock = Date.now) {}
+  constructor(
+    private readonly clock: Clock = Date.now,
+    private readonly settledLimit = SETTLED_IDS_MAX,
+  ) {}
 
   // Registers a displayed candidate (idempotent — re-showing the same
   // spanId+index, e.g. once for the ghost-text slot and once for its
@@ -97,7 +106,7 @@ export class SuggestionOutcomeTracker {
     const entry = this.entries.get(id);
     if (!entry || entry.outcome !== "rejected") return null;
     entry.tag = tag;
-    this.settledIds.add(id);
+    this.rememberSettled(id);
     return this.toRecord(id, entry);
   }
 
@@ -117,7 +126,7 @@ export class SuggestionOutcomeTracker {
       entry.decidedAt = now;
       entry.latencyToDecisionMs = now - entry.displayedAt;
       out.push(this.toRecord(id, entry));
-      this.settledIds.add(id);
+      this.rememberSettled(id);
       this.entries.delete(id);
     }
     this.openIds.clear();
@@ -167,7 +176,7 @@ export class SuggestionOutcomeTracker {
     const entry = this.entries.get(id);
     if (!entry || !entry.decided) return;
     this.entries.delete(id);
-    this.settledIds.add(id);
+    this.rememberSettled(id);
   }
 
   // Moves `id` into settledIds and, unless we still need the entry for a
@@ -175,8 +184,30 @@ export class SuggestionOutcomeTracker {
   // retain every past suggestion.
   private settle(id: string, keepForTag: boolean): void {
     this.openIds.delete(id);
-    this.settledIds.add(id);
+    this.rememberSettled(id);
     if (!keepForTag) this.entries.delete(id);
+  }
+
+  // Insertion-ordered Set: re-adding moves the id to the end, then
+  // evict the oldest once we're over the cap.
+  private rememberSettled(id: string): void {
+    this.settledIds.delete(id);
+    this.settledIds.add(id);
+    while (this.settledIds.size > this.settledLimit) {
+      const oldest = this.settledIds.values().next().value;
+      if (oldest === undefined) break;
+      this.settledIds.delete(oldest);
+    }
+  }
+
+  // Test helper: how many decided ids are currently remembered.
+  settledCount(): number {
+    return this.settledIds.size;
+  }
+
+  // Test helper: whether `id` is still in the settled set (not evicted).
+  isSettled(id: string): boolean {
+    return this.settledIds.has(id);
   }
 
   expireOpen(now = this.clock()): OutcomeRecord[] {
@@ -194,4 +225,28 @@ export class SuggestionOutcomeTracker {
       latencyToDecisionMs: entry.latencyToDecisionMs!,
     };
   }
+}
+
+// Overlay helper: starting a new tag chip must release the previous
+// pending outcome so a second reject within the 3s chip window does not
+// leave the first entry in the map forever.
+export function beginPendingOutcome(
+  tracker: SuggestionOutcomeTracker,
+  previousId: string | null,
+  nextId: string | null,
+): string | null {
+  if (previousId && previousId !== nextId) tracker.release(previousId);
+  return nextId;
+}
+
+// Overlay helper: after the user picks a tag, write it and drop the
+// tracker entry (the id stays settled so it cannot be reopened).
+export function applyTagAndRelease(
+  tracker: SuggestionOutcomeTracker,
+  id: string,
+  tag: string,
+): OutcomeRecord | null {
+  const record = tracker.updateTag(id, tag);
+  if (record) tracker.release(id);
+  return record;
 }
