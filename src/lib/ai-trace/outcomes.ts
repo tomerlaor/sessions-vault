@@ -33,15 +33,25 @@ export class SuggestionOutcomeTracker {
   // Suggestion ids currently shown and not yet decided — what a new batch
   // (supersede) or a teardown (expire) resolves in bulk.
   private readonly openIds = new Set<string>();
+  // Ids that have already been decided. Kept after the entry itself is
+  // pruned from `entries` so a later show() cannot reopen them and let a
+  // subsequent expire/supersede overwrite the first decision (Engineer
+  // review of #140).
+  private readonly settledIds = new Set<string>();
 
   constructor(private readonly clock: Clock = Date.now) {}
 
   // Registers a displayed candidate (idempotent — re-showing the same
   // spanId+index, e.g. once for the ghost-text slot and once for its
   // matching popup row, keeps the original displayedAt) and marks it open.
+  // A suggestion that was already decided is left settled: it is not
+  // re-added to the open set, so a later expire cannot overwrite
+  // "accepted" (or any other first decision).
   show(spanId: string, candidateIndex: number, now = this.clock()): string {
     const id = suggestionId(spanId, candidateIndex);
-    if (!this.entries.has(id)) {
+    const existing = this.entries.get(id);
+    if (existing?.decided || this.settledIds.has(id)) return id;
+    if (!existing) {
       this.entries.set(id, {
         spanId,
         candidateIndex,
@@ -63,6 +73,7 @@ export class SuggestionOutcomeTracker {
     outcome: DecidableOutcome,
     now = this.clock(),
   ): OutcomeRecord | null {
+    if (this.settledIds.has(id)) return null;
     const entry = this.entries.get(id);
     if (!entry || entry.decided) return null;
     entry.decided = true;
@@ -70,7 +81,11 @@ export class SuggestionOutcomeTracker {
     entry.decidedAt = now;
     entry.latencyToDecisionMs = now - entry.displayedAt;
     this.openIds.delete(id);
-    return this.toRecord(id, entry);
+    const record = this.toRecord(id, entry);
+    // Keep rejected rows in the map so a later tag chip can update the
+    // same outcome; every other decision is pruned immediately.
+    this.settle(id, entry.outcome === "rejected");
+    return record;
   }
 
   // The one allowed post-decision write (double-decision is otherwise
@@ -82,6 +97,7 @@ export class SuggestionOutcomeTracker {
     const entry = this.entries.get(id);
     if (!entry || entry.outcome !== "rejected") return null;
     entry.tag = tag;
+    this.settledIds.add(id);
     return this.toRecord(id, entry);
   }
 
@@ -101,6 +117,8 @@ export class SuggestionOutcomeTracker {
       entry.decidedAt = now;
       entry.latencyToDecisionMs = now - entry.displayedAt;
       out.push(this.toRecord(id, entry));
+      this.settledIds.add(id);
+      this.entries.delete(id);
     }
     this.openIds.clear();
     return out;
@@ -120,9 +138,45 @@ export class SuggestionOutcomeTracker {
     id: string,
     now = this.clock(),
   ): { accepted: OutcomeRecord | null; superseded: OutcomeRecord[] } {
-    const accepted = this.decide(id, "accepted", now);
-    if (!accepted) return { accepted: null, superseded: [] };
-    return { accepted, superseded: this.supersedeOpen(now) };
+    const { decided, superseded } = this.decideAndSupersedeSiblings(
+      id,
+      "accepted",
+      now,
+    );
+    return { accepted: decided, superseded };
+  }
+
+  // Same as acceptAndSupersedeSiblings, but for a reject or dismiss: the
+  // chosen item is decided as `outcome`, and every other still-open
+  // sibling in the set is superseded immediately so they are not left
+  // to expire later with a huge latency (Engineer review of #140).
+  decideAndSupersedeSiblings(
+    id: string,
+    outcome: DecidableOutcome,
+    now = this.clock(),
+  ): { decided: OutcomeRecord | null; superseded: OutcomeRecord[] } {
+    const decided = this.decide(id, outcome, now);
+    if (!decided) return { decided: null, superseded: [] };
+    return { decided, superseded: this.supersedeOpen(now) };
+  }
+
+  // Drop a decided entry we no longer need to keep for a tag update
+  // (e.g. the tag chip timed out). The id stays in settledIds so it
+  // cannot be reopened.
+  release(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry || !entry.decided) return;
+    this.entries.delete(id);
+    this.settledIds.add(id);
+  }
+
+  // Moves `id` into settledIds and, unless we still need the entry for a
+  // later tag update, drops it from the map so a long session does not
+  // retain every past suggestion.
+  private settle(id: string, keepForTag: boolean): void {
+    this.openIds.delete(id);
+    this.settledIds.add(id);
+    if (!keepForTag) this.entries.delete(id);
   }
 
   expireOpen(now = this.clock()): OutcomeRecord[] {

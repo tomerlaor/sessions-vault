@@ -224,6 +224,38 @@ describe("SuggestionOutcomeTracker", () => {
     expect(tracker.decide(other, "dismissed")?.outcome).toBe("dismissed");
   });
 
+  it("rejecting or dismissing one popup item supersedes the other items in that set right away", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    const ids = [0, 1, 2].map((i) => tracker.show("span-1", i, 0));
+
+    const { decided, superseded } = tracker.decideAndSupersedeSiblings(
+      ids[0],
+      "dismissed",
+      40,
+    );
+
+    expect(decided).toMatchObject({
+      suggestionId: "span-1:0",
+      outcome: "dismissed",
+      latencyToDecisionMs: 40,
+    });
+    expect(superseded.map((r) => r.candidateIndex).sort()).toEqual([1, 2]);
+    expect(superseded.every((r) => r.outcome === "superseded")).toBe(true);
+    expect(tracker.expireOpen()).toEqual([]);
+  });
+
+  it("show() does not re-add a decided id to the open set, so a later expire cannot overwrite 'accepted'", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    const id = tracker.show("span-1", 0, 0);
+    expect(tracker.decide(id, "accepted", 10)?.outcome).toBe("accepted");
+
+    // Re-showing the same suggestion (or a stale ghost-text path) must
+    // not put it back in the open set.
+    tracker.show("span-1", 0, 20);
+    expect(tracker.expireOpen(30)).toEqual([]);
+    expect(tracker.decide(id, "dismissed")).toBeNull();
+  });
+
   it("re-showing the same spanId+index (e.g. the ghost-text slot and its matching popup row) keeps the original displayedAt", () => {
     let now = 0;
     const tracker = new SuggestionOutcomeTracker(() => now);
