@@ -103,6 +103,10 @@ export interface AttemptRecord {
 export interface TraceStore {
   write(span: SpanRecord): void | Promise<void>;
   writeAttempt(attempt: AttemptRecord): void | Promise<void>;
+  // Optional, like isActive below (T3, #91) — a store that doesn't
+  // implement it (e.g. a minimal test fake) simply never gets outcome
+  // writes; the overlay must treat that the same as tracing being off.
+  writeOutcome?(outcome: OutcomeRecord): void | Promise<void>;
   flush(): void | Promise<void>;
   // Best-effort liveness check (T2, #90/#118) so a call site that resolved
   // this store at call start can still skip writing once an in-flight
@@ -110,6 +114,28 @@ export interface TraceStore {
   // without an enable/disable concept (e.g. MemoryTraceStore) omit this and
   // are always treated as active.
   isActive?(): boolean;
+}
+
+// T3 (#91): accept/reject/dismiss/supersede/expire for a displayed
+// suggestion candidate. "superseded" and "expired" are always bulk
+// resolutions (see SuggestionOutcomeTracker in ./outcomes), never a
+// caller's direct single-suggestion decision.
+export type OutcomeKind =
+  "accepted" | "rejected" | "dismissed" | "superseded" | "expired";
+
+// Mirrors `ai_outcomes` from the tracing plan, camelCase. suggestionId is
+// `${spanId}:${candidateIndex}` — the primary key, upserted so a later tag
+// update lands on the same row. Metadata only: no suggestion or lyric text
+// belongs here, ever. `tag` is whatever fixed, short identifier the
+// feature already uses (e.g. LyricRejectionTag) — never free text.
+export interface OutcomeRecord {
+  suggestionId: string;
+  spanId: string;
+  candidateIndex: number;
+  outcome: OutcomeKind;
+  tag: string | null;
+  decidedAt: number; // epoch ms
+  latencyToDecisionMs: number;
 }
 
 // Threaded explicitly through call sites (no AsyncLocalStorage in the

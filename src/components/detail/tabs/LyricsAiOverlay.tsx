@@ -64,7 +64,16 @@ import {
   switchToLocalAIConfig,
 } from "../../../lib/lyrics-privacy";
 import { traced } from "../../../lib/ai-trace";
-import { getActiveTraceStore } from "../../../lib/ai-trace/runtime";
+import {
+  getActiveTraceStore,
+  recordAiOutcome,
+} from "../../../lib/ai-trace/runtime";
+import {
+  SuggestionOutcomeTracker,
+  suggestionId,
+  beginPendingOutcome,
+  applyTagAndRelease,
+} from "../../../lib/ai-trace/outcomes";
 import LyricsCloudConsentModal from "../../shared/LyricsCloudConsentModal";
 import type {
   Project,
@@ -92,6 +101,12 @@ interface PopupItem {
   text: string;
   // Shown instead of the mode name, e.g. "rhyme" for a rhyming next-word option.
   label?: string;
+  // Position among the candidates this request displayed, and the span
+  // that produced them (null when tracing was off at request time) —
+  // together, suggestionId(spanId, candidateIndex) for ai_outcomes (T3,
+  // #91).
+  candidateIndex: number;
+  spanId: string | null;
 }
 
 interface Props {
@@ -163,6 +178,18 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     const [pendingTagEventId, setPendingTagEventId] = useState<string | null>(
       null,
     );
+    // The ai_outcomes suggestion_id a chosen tag should update (T3, #91) —
+    // tracks pendingTagEventId's lyric_style_events row 1:1, but is a
+    // separate id (`${spanId}:${candidateIndex}`), not the style event's.
+    const [pendingOutcomeId, setPendingOutcomeId] = useState<string | null>(
+      null,
+    );
+    // Ref is the source of truth for "which rejected suggestion the
+    // current tag chip belongs to" — the state value is only for the
+    // click handler render. A second reject within 3s must release the
+    // previous entry, and the callback would otherwise see a stale
+    // pendingOutcomeId.
+    const pendingOutcomeIdRef = useRef<string | null>(null);
 
     const debouncer = useRef(createDebouncer(800)).current;
     const abortControllerRef = useRef<AbortController | null>(null);
@@ -170,6 +197,33 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     const tagTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
       undefined,
     );
+    // Pure accept/reject/dismiss/supersede/expire state machine (T3, #91) —
+    // keyed by suggestion_id, shared across this overlay instance's whole
+    // lifetime so a later batch can supersede an earlier undecided one.
+    const outcomeTracker = useRef(new SuggestionOutcomeTracker()).current;
+    // The span (if any) behind whatever is currently in currentSuggestion —
+    // candidateIndex is always 0 there (the single ghost-text/Tab-accept
+    // slot; popup items carry their own spanId/candidateIndex directly).
+    const currentSuggestionSpanIdRef = useRef<string | null>(null);
+
+    // Resolves whatever is still open (shown, undecided) in the tracker as
+    // "superseded" — called right before a new batch of candidates
+    // replaces an old one that was never accepted/rejected/dismissed (T3,
+    // #91).
+    const supersedeOpenSuggestions = useCallback(() => {
+      for (const record of outcomeTracker.supersedeOpen())
+        void recordAiOutcome(record);
+    }, [outcomeTracker]);
+
+    // Unmount or a project switch that discards this overlay instance
+    // (T3, #91): whatever suggestion is still open never got a decision —
+    // record it as expired rather than leaving it open forever.
+    useEffect(() => {
+      return () => {
+        for (const record of outcomeTracker.expireOpen())
+          void recordAiOutcome(record);
+      };
+    }, [project.id, outcomeTracker]);
 
     // The AI config includes the API key, which is read from the OS keychain
     // (and may prompt for the password), so only load it once consent (if
@@ -310,8 +364,11 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
 
     useEffect(() => {
       if (!cfg.enabled || !aiConfig || project.aiOptOut) {
+        supersedeOpenSuggestions();
         setGhostText("");
         setCurrentSuggestion(null);
+        currentSuggestionSpanIdRef.current = null;
+        setPopupItems([]);
         setStatus("idle");
         return;
       }
@@ -340,8 +397,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         const lineTextBeforeCursor = draft.slice(lineStart, selectionStart);
 
         if (isBlankContext(draft)) {
+          supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
+          currentSuggestionSpanIdRef.current = null;
           setPopupItems([]);
           setStatus("idle");
           return;
@@ -358,6 +417,12 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         abortControllerRef.current = controller;
         const { signal } = controller;
         const isCurrent = () => abortControllerRef.current === controller;
+
+        // Set inside whichever branch's traced() callback runs below — null
+        // whenever tracing is off (no store), so later outcome tracking is
+        // skipped gracefully (T3, #91) rather than tracking an id nothing
+        // will ever persist.
+        let spanId: string | null = null;
 
         setCurrentMode(mode);
 
@@ -384,8 +449,13 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           // In popup display mode the popup prompt already lists several
           // next_word options alongside the other modes.
           // Several candidates (one rhyming), shown in the suggestion list.
+          // Resolve whatever is still on screen before we clear it, so a
+          // later abort/empty/error does not leave the old suggestion to
+          // expire at unmount hours later (Engineer review of #140).
+          supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
+          currentSuggestionSpanIdRef.current = null;
           setPopupItems([]);
           setStatus("loading");
           try {
@@ -405,6 +475,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 salt,
               },
               (ctx) => {
+                spanId = store ? ctx.spanId : null;
                 ctx.span.lang = hebrew ? "he" : "en";
                 return requestNextWordOptions({
                   aiConfig,
@@ -438,18 +509,27 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               baseInput,
             );
             if (options.length === 0) {
+              supersedeOpenSuggestions();
               setStatus("idle");
               return;
             }
+            supersedeOpenSuggestions();
+            if (spanId) {
+              const shownSpanId = spanId;
+              options.forEach((_, i) => outcomeTracker.show(shownSpanId, i));
+            }
             setPopupItems(
-              options.map((o) => ({
+              options.map((o, i) => ({
                 mode: "next_word",
                 text: o.text,
                 label: o.kind === "rhyme" ? "rhyme" : undefined,
+                candidateIndex: i,
+                spanId,
               })),
             );
             // Tab accepts the first (most natural) option.
             setCurrentSuggestion(options[0].text);
+            currentSuggestionSpanIdRef.current = spanId;
             setStatus("ready");
             lastSignatureRef.current = signature;
           } catch (err) {
@@ -485,6 +565,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 salt,
               },
               (ctx) => {
+                spanId = store ? ctx.spanId : null;
                 ctx.span.lang = hebrew ? "he" : "en";
                 return requestPopupSuggestions({
                   aiConfig,
@@ -510,12 +591,22 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               }, 6000);
               return;
             }
+            const sanitized = sanitizePopupSuggestions(
+              result.value.suggestions,
+              lineTextBeforeCursor,
+              draft,
+            );
+            supersedeOpenSuggestions();
+            if (spanId) {
+              const shownSpanId = spanId;
+              sanitized.forEach((_, i) => outcomeTracker.show(shownSpanId, i));
+            }
             setPopupItems(
-              sanitizePopupSuggestions(
-                result.value.suggestions,
-                lineTextBeforeCursor,
-                draft,
-              ),
+              sanitized.map((item, i) => ({
+                ...item,
+                candidateIndex: i,
+                spanId,
+              })),
             );
             setStatus("ready");
             lastSignatureRef.current = signature;
@@ -532,8 +623,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             }
           }
         } else if (mode !== "next_word") {
+          supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
+          currentSuggestionSpanIdRef.current = null;
           setStatus("loading");
           try {
             const { system, prompt } = buildLyricsSuggestionPrompt({
@@ -555,6 +648,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 salt,
               },
               (ctx) => {
+                spanId = store ? ctx.spanId : null;
                 ctx.span.lang = hebrew ? "he" : "en";
                 return requestStreamSuggestion({
                   aiConfig,
@@ -621,8 +715,11 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               suggestion = trimRepeatedTail(suggestion, afterCursor);
             }
             if (suggestion) {
+              supersedeOpenSuggestions();
+              if (spanId) outcomeTracker.show(spanId, 0);
               setGhostText(suggestion);
               setCurrentSuggestion(suggestion);
+              currentSuggestionSpanIdRef.current = spanId;
               setStatus("ready");
               lastSignatureRef.current = signature;
             } else {
@@ -630,8 +727,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               // quote/fence) isn't a real suggestion — go idle rather than
               // "ready" with nothing to show, and don't record the
               // signature so a retry on the same input can still run.
+              supersedeOpenSuggestions();
               setGhostText("");
               setCurrentSuggestion(null);
+              currentSuggestionSpanIdRef.current = null;
               setStatus("idle");
             }
           } catch (err) {
@@ -670,6 +769,8 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       globalProfile,
       projectProfile,
       debouncer,
+      outcomeTracker,
+      supersedeOpenSuggestions,
     ]);
 
     const triggerProfileRegenIfNeeded = useCallback(
@@ -709,7 +810,12 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     );
 
     const handleAccept = useCallback(
-      async (text: string, mode: LyricSuggestionMode) => {
+      async (
+        text: string,
+        mode: LyricSuggestionMode,
+        spanId: string | null,
+        candidateIndex: number,
+      ) => {
         // Completion suggestions are raw model text and may need a space
         // added (or not) where they meet what the writer already typed —
         // see src/lib/lyrics-join.ts. next_word suggestions are already
@@ -721,8 +827,18 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         onInsert(toInsert, mode);
         setGhostText("");
         setCurrentSuggestion(null);
+        currentSuggestionSpanIdRef.current = null;
         setStatus("idle");
         setPopupItems([]);
+
+        if (spanId) {
+          const { accepted, superseded } =
+            outcomeTracker.acceptAndSupersedeSiblings(
+              suggestionId(spanId, candidateIndex),
+            );
+          if (accepted) void recordAiOutcome(accepted);
+          for (const record of superseded) void recordAiOutcome(record);
+        }
 
         await Promise.all([
           logStyleEvent({
@@ -731,6 +847,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             mode,
             accepted: true,
             tag: null,
+            spanId,
           }),
           logStyleEvent({
             projectId: project.id,
@@ -738,6 +855,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             mode,
             accepted: true,
             tag: null,
+            spanId,
           }),
         ]);
 
@@ -749,16 +867,38 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         selectionStart,
         onInsert,
         project.id,
+        outcomeTracker,
         triggerProfileRegenIfNeeded,
       ],
     );
 
     const handleReject = useCallback(
-      async (text: string, mode: LyricSuggestionMode) => {
+      async (
+        text: string,
+        mode: LyricSuggestionMode,
+        spanId: string | null,
+        candidateIndex: number,
+      ) => {
         setGhostText("");
         setCurrentSuggestion(null);
+        currentSuggestionSpanIdRef.current = null;
         setStatus("idle");
         setPopupItems([]);
+
+        // Written unconditionally, in both feedback modes — metadata only,
+        // no suggestion text (T3, #91). Only the "tagged" mode can later
+        // upgrade this same row to "rejected" with a reason via the tag
+        // chip below; "minimal" mode has no such gesture, so it stays
+        // "dismissed".
+        let outcomeId: string | null = null;
+        if (spanId) {
+          outcomeId = suggestionId(spanId, candidateIndex);
+          const kind = cfg.feedbackMode === "tagged" ? "rejected" : "dismissed";
+          const { decided, superseded } =
+            outcomeTracker.decideAndSupersedeSiblings(outcomeId, kind);
+          if (decided) void recordAiOutcome(decided);
+          for (const record of superseded) void recordAiOutcome(record);
+        }
 
         if (cfg.feedbackMode === "tagged") {
           const [eventId] = await Promise.all([
@@ -768,6 +908,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               mode,
               accepted: false,
               tag: null,
+              spanId,
             }),
             logStyleEvent({
               projectId: null,
@@ -775,18 +916,30 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               mode,
               accepted: false,
               tag: null,
+              spanId,
             }),
           ]);
           setPendingTagEventId(eventId);
+          pendingOutcomeIdRef.current = beginPendingOutcome(
+            outcomeTracker,
+            pendingOutcomeIdRef.current,
+            outcomeId,
+          );
+          setPendingOutcomeId(pendingOutcomeIdRef.current);
           setTagChipVisible(true);
           clearTimeout(tagTimerRef.current);
           tagTimerRef.current = setTimeout(() => {
             setTagChipVisible(false);
             setPendingTagEventId(null);
+            if (outcomeId) outcomeTracker.release(outcomeId);
+            if (pendingOutcomeIdRef.current === outcomeId) {
+              pendingOutcomeIdRef.current = null;
+            }
+            setPendingOutcomeId(null);
           }, 3000);
         }
       },
-      [cfg.feedbackMode, project.id],
+      [cfg.feedbackMode, project.id, outcomeTracker],
     );
 
     useImperativeHandle(
@@ -797,11 +950,21 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           !!currentSuggestion,
         acceptSuggestion: () => {
           if (currentSuggestion && currentMode)
-            handleAccept(currentSuggestion, currentMode);
+            handleAccept(
+              currentSuggestion,
+              currentMode,
+              currentSuggestionSpanIdRef.current,
+              0,
+            );
         },
         dismissSuggestion: () => {
           if (currentSuggestion && currentMode) {
-            handleReject(currentSuggestion, currentMode);
+            handleReject(
+              currentSuggestion,
+              currentMode,
+              currentSuggestionSpanIdRef.current,
+              0,
+            );
           } else {
             setGhostText("");
             setCurrentSuggestion(null);
@@ -935,7 +1098,14 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 popupItems.map((item, i) => (
                   <button
                     key={i}
-                    onClick={() => handleAccept(item.text, item.mode)}
+                    onClick={() =>
+                      handleAccept(
+                        item.text,
+                        item.mode,
+                        item.spanId,
+                        item.candidateIndex,
+                      )
+                    }
                     style={{
                       width: "100%",
                       display: "flex",
@@ -1019,8 +1189,18 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 onClick={async () => {
                   if (pendingTagEventId)
                     await updateEventTag(pendingTagEventId, tag);
+                  if (pendingOutcomeId) {
+                    const record = applyTagAndRelease(
+                      outcomeTracker,
+                      pendingOutcomeId,
+                      tag,
+                    );
+                    if (record) void recordAiOutcome(record);
+                  }
+                  pendingOutcomeIdRef.current = null;
                   setTagChipVisible(false);
                   setPendingTagEventId(null);
+                  setPendingOutcomeId(null);
                 }}
                 style={{
                   fontSize: 10.5,

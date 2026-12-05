@@ -348,6 +348,33 @@ describe("MemoryTraceStore", () => {
     expect(store.attempts).toHaveLength(1);
     await expect(store.flush()).resolves.toBeUndefined();
   });
+
+  it("writeOutcome records a new suggestion_id and upserts a repeat (tag update) onto the same row (T3, #91)", () => {
+    const store = new MemoryTraceStore();
+    store.writeOutcome({
+      suggestionId: "span-1:0",
+      spanId: "span-1",
+      candidateIndex: 0,
+      outcome: "rejected",
+      tag: null,
+      decidedAt: 100,
+      latencyToDecisionMs: 50,
+    });
+    expect(store.outcomes).toHaveLength(1);
+
+    store.writeOutcome({
+      suggestionId: "span-1:0",
+      spanId: "span-1",
+      candidateIndex: 0,
+      outcome: "rejected",
+      tag: "too_cheesy",
+      decidedAt: 100,
+      latencyToDecisionMs: 50,
+    });
+
+    expect(store.outcomes).toHaveLength(1);
+    expect(store.outcomes[0].tag).toBe("too_cheesy");
+  });
 });
 
 describe("traced()", () => {

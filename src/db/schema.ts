@@ -117,6 +117,11 @@ export const lyricStyleEvents = sqliteTable("lyric_style_events", {
   mode: text("mode").notNull(),
   accepted: integer("accepted").notNull(),
   tag: text("tag"),
+  // Links to the ai_spans row (ai-traces.db) that produced this suggestion,
+  // when tracing was on at the time (T3, #91). Nullable — most events
+  // predate this column or were logged with tracing off; no FK, since it
+  // points at a separate database file.
+  spanId: text("span_id"),
   createdAt: integer("created_at").notNull(),
 });
 

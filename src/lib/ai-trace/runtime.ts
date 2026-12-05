@@ -11,8 +11,9 @@ import {
   getTraceDb,
   rotateInstallSalt,
 } from "../../db/trace-client";
+import { clearStyleEventSpanIds } from "../../db/queries/lyrics-ai";
 import { SqliteTraceStore } from "./sqlite-store";
-import type { TraceStore } from "./types";
+import type { OutcomeRecord, TraceStore } from "./types";
 
 let _store: SqliteTraceStore | null = null;
 // Set the moment anything actually needs the store — the constructor's own
@@ -67,6 +68,25 @@ export async function getActiveTraceStore(): Promise<{
   }
 }
 
+// Best-effort outcome write for a displayed suggestion's eventual accept/
+// reject/dismiss/supersede/expire (tracing T3, #91). Mirrors safeWrite()
+// in ./index: fetches whatever store is currently active (the same opt-in
+// gate every span write goes through — nothing is fetched, let alone
+// written, while "Keep AI activity log" is off) and checks isActive()
+// right before writing, since a decision can land long after the request
+// that displayed the suggestion. Never throws — a tracing failure must
+// never surface in the lyrics overlay's UI.
+export async function recordAiOutcome(outcome: OutcomeRecord): Promise<void> {
+  try {
+    const { store } = await getActiveTraceStore();
+    if (!store?.writeOutcome) return;
+    if (store.isActive && !store.isActive()) return;
+    await store.writeOutcome(outcome);
+  } catch {
+    // best-effort only
+  }
+}
+
 // Deletes every ai_spans/ai_attempts/ai_outcomes row (and drops any
 // in-memory buffer), keeping ai_trace_meta's salt/schema rows — though the
 // salt itself is rotated right after (L2, #118). Used by the "Clear log"
@@ -81,7 +101,18 @@ export async function clearAiActivityLog(): Promise<{ ok: boolean }> {
   // the same thing; calling it again here is what lets a concurrent
   // setKeepAiActivityLog(false) path see the bump immediately too.
   store.bumpGeneration();
-  return store.clearAll();
+  const result = await store.clearAll();
+  // lyric_style_events lives in sessions.db, not ai-traces.db. Null the
+  // pointers so they don't keep referring to span rows we just deleted,
+  // matching the Settings copy ("Turning this off deletes the existing
+  // log."). Best-effort: a failure here must not flip a successful clear
+  // into an error.
+  try {
+    await clearStyleEventSpanIds();
+  } catch {
+    // ignore
+  }
+  return result;
 }
 
 // Number of logged spans, for the "Keep AI activity log" row (confirm-on-

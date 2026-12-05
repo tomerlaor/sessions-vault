@@ -2,6 +2,8 @@
 // No persistence yet — see memory-store.ts and each type's doc comment.
 export type {
   AttemptRecord,
+  OutcomeKind,
+  OutcomeRecord,
   SpanFeature,
   SpanLocality,
   SpanMode,
@@ -19,6 +21,12 @@ export { hashPrompt } from "./hash";
 export { scrubError } from "./scrub";
 export type { ScrubbedError } from "./scrub";
 export { createTracingMiddleware } from "./middleware";
+export {
+  SuggestionOutcomeTracker,
+  suggestionId,
+  type Clock,
+  type DecidableOutcome,
+} from "./outcomes";
 
 import { scrubError } from "./scrub";
 import type {
