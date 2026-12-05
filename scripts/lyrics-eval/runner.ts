@@ -363,6 +363,12 @@ async function runLineCandidatesTrial(
   const ranked = rankLineCandidates(rawTexts, {
     mode: fixture.mode,
     textBeforeCursor: ctx.linePrefix,
+    // Mirrors the app's LyricsAiOverlay exactly, so a --candidates eval run
+    // and the real app score completion candidates the same way (#125/R5
+    // review blockers 1-2).
+    textAfterCursor: promptInput.currentLine.slice(
+      promptInput.textBeforeCursor.length,
+    ),
     lyrics: fixture.lyrics,
     allow,
     target,

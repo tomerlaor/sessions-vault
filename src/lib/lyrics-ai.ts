@@ -12,8 +12,10 @@ import {
   CURSOR_MARKER,
   isCopyOfExistingLine,
   sanitizeLyricsOutput,
+  trimRepeatedTail,
   type SanitizeMode,
 } from "./lyrics-sanitize";
+import { smartJoinCompletion } from "./lyrics-join";
 
 // Warms the English dictionary on first use of this module so later calls
 // get dictionary-backed rhymes/syllables; every nextLineTargets() call
@@ -56,7 +58,7 @@ export function isHebrew(text: string): boolean {
 // fresh Hebrew song (empty lyrics, Hebrew songContext) always picked the
 // English prompt set and the model answered in English about a Hebrew brief
 // it could clearly see — not a wording problem, a wrong-language-prompt bug.
-function detectHebrewContext(input: {
+export function detectHebrewContext(input: {
   lyrics: string;
   currentLine: string;
   songContext?: string | null;
@@ -1109,6 +1111,10 @@ export interface RankedLineCandidate {
   // Whether this candidate satisfies every target that was actually given
   // (a missing target is never a failure condition for it).
   passes: boolean;
+  // Set only when `passes` is false AND this entry is being shown anyway
+  // (the all-failed fallback below) — the target it actually missed. null
+  // for anything that passed.
+  fitHint: LineFitHint | null;
 }
 
 // The three honest hints for a kept-but-failing fallback candidate (see
@@ -1137,13 +1143,19 @@ export function lineFitHint(opts: {
 
 export interface RankLineCandidatesResult {
   // Best-first, capped at 3. Empty when every raw candidate sanitized away
-  // to nothing or was a verbatim copy of an existing line.
+  // to nothing or was a verbatim copy of an existing line. When at least
+  // one candidate passed validation, only passing ones are kept (unchanged
+  // from before) and each entry's fitHint is null. When NONE passed, up to
+  // 3 best-ranked candidates are kept anyway (R5 review #5 — keeping only
+  // one killed cycling, which Hebrew leans on heavily), each carrying its
+  // OWN fitHint via `candidates[i].fitHint` — a candidate that's merely
+  // closer-ranked isn't necessarily failing the same target as another.
   candidates: RankedLineCandidate[];
-  // Set only when `candidates` holds exactly one entry that did NOT pass
-  // validation — every candidate failed, so the single best-ranked one is
-  // kept so the UI can still offer it, flagged with an honest hint naming
-  // which target it actually missed. Null whenever any candidate passed (or
-  // there are no candidates at all).
+  // Convenience mirror of candidates[0]?.fitHint, for callers that only
+  // care about the top-ranked candidate (e.g. the eval runner, which only
+  // ever scores candidates[0]). null whenever any candidate passed (or
+  // there are no candidates at all) — see candidates[i].fitHint for the
+  // per-candidate breakdown an overlay cycling through the set needs.
   fitHint: LineFitHint | null;
 }
 
@@ -1164,20 +1176,44 @@ function syllableDistance(
   return 0;
 }
 
-// Sanitizes, drops verbatim copies, dedupes (case/whitespace-insensitive),
-// scores each survivor against `target` with the local prosody engine
-// (never the model's own endWord/intendedRhyme — same "verify, don't
-// trust" stance as verifyNextWordRhymes above), and ranks perfect > slant >
-// none, then by closeness to the syllable target. Array.prototype.sort is
-// stable (ES2019+), so equally-ranked candidates keep the model's/ranker's
-// original relative order. Top 3 of whatever passes; if NOTHING passes,
-// returns just the single best-ranked candidate with a fitHint naming what
-// it actually missed, rather than showing nothing at all.
+// Dedupe key for rankLineCandidates: case/whitespace-insensitive, and
+// (R5 review nit) punctuation-insensitive too ("Alone." / "alone" /
+// "ALONE!" are the same candidate) — \p{P} is Unicode-aware, so it also
+// strips Hebrew punctuation (gershayim, geresh) without touching the
+// letters themselves (letters are category L, never P).
+const DEDUPE_PUNCTUATION_RE = /\p{P}/gu;
+function dedupeKey(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(DEDUPE_PUNCTUATION_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Sanitizes, drops verbatim copies, dedupes (case/whitespace/punctuation-
+// insensitive), scores each survivor against `target` with the local
+// prosody engine (never the model's own endWord/intendedRhyme — same
+// "verify, don't trust" stance as verifyNextWordRhymes above), and ranks
+// perfect > slant > none, then by closeness to the syllable target.
+// Array.prototype.sort is stable (ES2019+), so equally-ranked candidates
+// keep the model's/ranker's original relative order. Top 3 of whatever
+// passes; if NOTHING passes, keeps up to 3 best-ranked candidates anyway
+// (R5 review #5 — keeping only one killed cycling, which Hebrew leans on
+// heavily), each with its OWN fitHint rather than copying the top one's.
 export function rankLineCandidates(
   rawTexts: string[],
   opts: {
     mode: SanitizeMode;
     textBeforeCursor?: string;
+    // #125/R5 review (blocker 1): completion's text already on the line
+    // after the cursor (mid-line editing) — a candidate that echoes it
+    // back (e.g. candidate " home alone tonight" when " tonight" is
+    // already there) is trimmed against it before ranking, same as the
+    // streaming fallback already does via trimRepeatedTail. Also used
+    // (blocker 2) to build the resulting whole line for rhyme scoring: the
+    // real end word can sit in this text, not in the candidate itself.
+    textAfterCursor?: string;
     lyrics: string;
     allow?: string;
     target: CandidateTarget;
@@ -1186,11 +1222,15 @@ export function rankLineCandidates(
   const seen = new Set<string>();
   const sanitized: string[] = [];
   for (const raw of rawTexts) {
-    const text = sanitizeSuggestion(raw, {
+    let text = sanitizeSuggestion(raw, {
       mode: opts.mode,
       textBeforeCursor: opts.textBeforeCursor,
     });
     if (!text) continue;
+    if (opts.mode === "completion" && opts.textAfterCursor) {
+      text = trimRepeatedTail(text, opts.textAfterCursor);
+      if (!text) continue;
+    }
     if (
       isCopyOfExistingLine(text, opts.lyrics, {
         mode: opts.mode,
@@ -1200,7 +1240,7 @@ export function rankLineCandidates(
     ) {
       continue;
     }
-    const key = text.trim().toLowerCase().replace(/\s+/g, " ");
+    const key = dedupeKey(text);
     if (seen.has(key)) continue;
     seen.add(key);
     sanitized.push(text);
@@ -1211,7 +1251,24 @@ export function rankLineCandidates(
     rhymeOk: boolean;
     syllableOk: boolean;
   })[] = sanitized.map((text) => {
-    const endWord = stripTrailingPunct(lastWord(text));
+    // Completion's candidate is only the continuation — the real end word
+    // of the FINISHED line can sit in the untouched text after the cursor
+    // rather than in the candidate itself (e.g. candidate "ne" finishing
+    // "...all alo" with nothing after the cursor: the real end word is
+    // "alone", not "ne"; or a candidate that leads into existing
+    // after-cursor text, where that text's own last word is what actually
+    // ends the line). Syllables stay on the candidate text alone:
+    // computeCandidateTarget's completion target is a REMAINING budget
+    // (the full line's target minus what the typed prefix already used),
+    // not a whole-line target, so scoring it against the joined line would
+    // compare the wrong units.
+    const before = opts.textBeforeCursor ?? "";
+    const afterOnLine = opts.textAfterCursor ?? "";
+    const joined =
+      opts.mode === "completion"
+        ? before + smartJoinCompletion(before, text) + afterOnLine
+        : text;
+    const endWord = stripTrailingPunct(lastWord(joined));
     const rhyme: RankedLineCandidate["rhyme"] = opts.target.rhymeWith
       ? rhymes(endWord, opts.target.rhymeWith, opts.target.lang)
       : "none";
@@ -1226,6 +1283,7 @@ export function rankLineCandidates(
       rhyme,
       syllables,
       passes: rhymeOk && syllableOk,
+      fitHint: null,
       rhymeOk,
       syllableOk,
     };
@@ -1244,23 +1302,23 @@ export function rankLineCandidates(
   if (passing.length > 0) {
     return { candidates: passing.slice(0, 3), fitHint: null };
   }
-  const best = ranked[0];
-  const fitHint = lineFitHint({
-    rhymeOk: best.rhymeOk,
-    syllableOk: best.syllableOk,
-    hasRhymeTarget: !!opts.target.rhymeWith,
-  });
-  return {
-    candidates: [
-      {
-        text: best.text,
-        rhyme: best.rhyme,
-        syllables: best.syllables,
-        passes: best.passes,
-      },
-    ],
-    fitHint,
-  };
+
+  // R5 review #5: every candidate failed — keep up to 3 best-ranked ones
+  // (instead of just the single best) so cycling still has something to
+  // offer, each flagged with the target IT actually missed rather than
+  // all borrowing the top candidate's hint.
+  const kept = ranked.slice(0, 3).map((c) => ({
+    text: c.text,
+    rhyme: c.rhyme,
+    syllables: c.syllables,
+    passes: c.passes,
+    fitHint: lineFitHint({
+      rhymeOk: c.rhymeOk,
+      syllableOk: c.syllableOk,
+      hasRhymeTarget: !!opts.target.rhymeWith,
+    }),
+  }));
+  return { candidates: kept, fitHint: kept[0]?.fitHint ?? null };
 }
 
 function candidatesInstruction(hebrew: boolean, n: number): string {
@@ -1331,15 +1389,104 @@ export function candidateAnnouncement(opts: {
   text: string;
   fitHint: LineFitHint | null;
   isMac: boolean;
+  // R5 review nit: the shortcut is only worth teaching the first time a
+  // candidate set appears — repeating it on every cycle is noise once the
+  // writer already knows the key. Defaults to true (the prior, always-on
+  // behavior) so other callers that don't care about this still get it.
+  includeShortcut?: boolean;
 }): string {
   const canCycle = opts.total > 1;
   let out = canCycle
     ? `Suggestion ${opts.index + 1} of ${opts.total}: ${opts.text}`
     : `Suggestion: ${opts.text}`;
   if (opts.fitHint) out += `. ${capitalize(opts.fitHint)}.`;
-  if (canCycle)
+  if (canCycle && (opts.includeShortcut ?? true)) {
+    // A period must separate the suggestion/hint from the shortcut
+    // sentence ("... cold. Alt+] for the next suggestion."), but never a
+    // double one when the text or hint already supplied it.
+    if (!/[.!?]$/.test(out)) out += ".";
     out += ` ${cycleShortcutSpoken(opts.isMac)} for the next suggestion.`;
+  }
   return out;
+}
+
+// ─── R5 review #5 / nits: candidate-set state as a pure reducer ───────────
+// LyricsAiOverlay has no React testing harness in this repo (vitest runs in
+// a plain node environment, no jsdom) — so the cycle/hint/shortcut-
+// announcement state transitions live here as plain data transforms the
+// overlay calls into useState, rather than inline setState calls that could
+// only ever be exercised by clicking through a real browser.
+
+export interface CandidateSetState {
+  // Best-first, same order rankLineCandidates returned.
+  candidates: string[];
+  // Aligned 1:1 with `candidates` — candidates[i]'s hint, or null if it
+  // passed validation.
+  fitHints: (LineFitHint | null)[];
+  index: number;
+  // Whether the NEXT announcement for this set should include the cycle
+  // shortcut sentence — true only until the writer has heard it once.
+  announceShortcut: boolean;
+}
+
+export const EMPTY_CANDIDATE_SET: CandidateSetState = {
+  candidates: [],
+  fitHints: [],
+  index: 0,
+  announceShortcut: false,
+};
+
+// A single candidate (the completion streaming fallback, or next_word's
+// "first option" slot) — never anything to cycle to, so the shortcut is
+// never queued.
+export function singleCandidateSet(text: string): CandidateSetState {
+  return {
+    candidates: [text],
+    fitHints: [null],
+    index: 0,
+    announceShortcut: false,
+  };
+}
+
+// Turns a fresh rankLineCandidates() result into cycle-ready state: index
+// reset to 0, and the discoverability shortcut queued for its first
+// announcement only when there's actually 2+ candidates to cycle through.
+// Callers should only call this when `result.candidates` is non-empty —
+// an empty/stale result means "leave whatever's showing alone, or go
+// idle", not "replace it with an empty set" (see EMPTY_CANDIDATE_SET).
+export function applyRankedCandidates(
+  result: RankLineCandidatesResult,
+): CandidateSetState {
+  return {
+    candidates: result.candidates.map((c) => c.text),
+    fitHints: result.candidates.map((c) => c.fitHint),
+    index: 0,
+    announceShortcut: result.candidates.length > 1,
+  };
+}
+
+// Alt+]/Alt+[ cycling: wraps via cycleCandidateIndex, and clears the
+// one-time shortcut flag (it was already spoken when this set first
+// appeared). A no-op (same reference back) when there's nothing to cycle.
+export function cycleCandidateSet(
+  state: CandidateSetState,
+  direction: 1 | -1,
+): CandidateSetState {
+  if (state.candidates.length <= 1) return state;
+  return {
+    ...state,
+    index: cycleCandidateIndex(state.index, state.candidates.length, direction),
+    announceShortcut: false,
+  };
+}
+
+// The hint for whichever candidate is CURRENTLY shown — changes as the
+// writer cycles, unlike the top-level RankLineCandidatesResult.fitHint
+// (which always mirrors candidates[0]).
+export function currentCandidateHint(
+  state: CandidateSetState,
+): LineFitHint | null {
+  return state.fitHints[state.index] ?? null;
 }
 
 // Whether a keydown event is just a modifier being pressed on its own (e.g.
@@ -1363,7 +1510,10 @@ export function isModifierOnlyKey(key: string): boolean {
 // layout reports e.key as a typographic quote for Option+]/Option+[, and
 // other layouts (Hebrew, etc.) report yet other characters from the same
 // physical keys. AltGr (ctrlKey + altKey) and any other modifier combo must
-// not trigger — only a bare Alt.
+// not trigger — only a bare Alt. Consequence (see LyricsTab.tsx's
+// onKeyDown): while 2+ candidates are showing, this intercepts the keys
+// that would otherwise type a typographic quote on a US Mac layout — the
+// writer can't type one until the candidate set is gone.
 export function lyricsCycleDirection(e: {
   key?: string;
   code: string;

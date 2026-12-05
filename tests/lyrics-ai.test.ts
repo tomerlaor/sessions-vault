@@ -1,23 +1,30 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import {
+  applyRankedCandidates,
   buildLyricsSuggestionPrompt,
   buildLyricsCandidatesPrompt,
   buildLyricsPopupPrompt,
   candidateAnnouncement,
   candidateIndicatorLabel,
   computeCandidateTarget,
+  currentCandidateHint,
   cycleCandidateIndex,
+  cycleCandidateSet,
   cycleShortcutLabel,
   determineSuggestionMode,
+  EMPTY_CANDIDATE_SET,
   isModifierOnlyKey,
+  type LineFitHint,
   lineFitHint,
   lyricsCycleDirection,
   normalizeNextWord,
   buildNextWordOptionsPrompt,
   normalizeNextWordOptions,
+  type RankLineCandidatesResult,
   rankLineCandidates,
   sanitizePopupSuggestions,
   sanitizeSuggestion,
+  singleCandidateSet,
   verifyNextWordRhymes,
 } from "../src/lib/lyrics-ai";
 import { loadEnglishDict } from "../src/lib/prosody";
@@ -2253,6 +2260,116 @@ describe("cycleCandidateIndex", () => {
   });
 });
 
+// R5 review: LyricsAiOverlay's candidate-set state transitions, extracted
+// as a pure reducer so they're testable without a React harness (this repo
+// has none — vitest runs in plain node, no jsdom).
+describe("candidate-set reducer (applyRankedCandidates / cycleCandidateSet / currentCandidateHint)", () => {
+  function rankedResult(
+    entries: { text: string; fitHint: LineFitHint | null }[],
+  ): RankLineCandidatesResult {
+    return {
+      candidates: entries.map((e) => ({
+        text: e.text,
+        rhyme: "none",
+        syllables: 0,
+        passes: e.fitHint === null,
+        fitHint: e.fitHint,
+      })),
+      fitHint: entries[0]?.fitHint ?? null,
+    };
+  }
+
+  it("applyRankedCandidates sets index 0 and queues the shortcut only for 2+ candidates", () => {
+    const multi = applyRankedCandidates(
+      rankedResult([
+        { text: "a", fitHint: null },
+        { text: "b", fitHint: null },
+      ]),
+    );
+    expect(multi).toEqual({
+      candidates: ["a", "b"],
+      fitHints: [null, null],
+      index: 0,
+      announceShortcut: true,
+    });
+
+    const single = applyRankedCandidates(
+      rankedResult([{ text: "a", fitHint: null }]),
+    );
+    expect(single.announceShortcut).toBe(false);
+  });
+
+  it("a new set resets the index and shortcut flag even mid-cycle", () => {
+    const first = applyRankedCandidates(
+      rankedResult([
+        { text: "a", fitHint: null },
+        { text: "b", fitHint: null },
+      ]),
+    );
+    const cycled = cycleCandidateSet(first, 1);
+    expect(cycled.index).toBe(1);
+    expect(cycled.announceShortcut).toBe(false);
+
+    const second = applyRankedCandidates(
+      rankedResult([
+        { text: "c", fitHint: null },
+        { text: "d", fitHint: null },
+      ]),
+    );
+    expect(second.index).toBe(0);
+    expect(second.announceShortcut).toBe(true);
+  });
+
+  it("cycleCandidateSet wraps and is a no-op for 0/1 candidates", () => {
+    const set = applyRankedCandidates(
+      rankedResult([
+        { text: "a", fitHint: null },
+        { text: "b", fitHint: null },
+        { text: "c", fitHint: null },
+      ]),
+    );
+    expect(cycleCandidateSet(set, 1).index).toBe(1);
+    expect(cycleCandidateSet({ ...set, index: 2 }, 1).index).toBe(0); // wraps
+
+    const lone = applyRankedCandidates(
+      rankedResult([{ text: "a", fitHint: null }]),
+    );
+    expect(cycleCandidateSet(lone, 1)).toBe(lone); // same reference, no-op
+    expect(cycleCandidateSet(EMPTY_CANDIDATE_SET, 1)).toBe(EMPTY_CANDIDATE_SET);
+  });
+
+  it("currentCandidateHint follows the index as the writer cycles", () => {
+    const set = applyRankedCandidates(
+      rankedResult([
+        { text: "a", fitHint: "may not rhyme" },
+        { text: "b", fitHint: "may not match the length" },
+      ]),
+    );
+    expect(currentCandidateHint(set)).toBe("may not rhyme");
+    expect(currentCandidateHint(cycleCandidateSet(set, 1))).toBe(
+      "may not match the length",
+    );
+  });
+
+  it("dismiss clears to EMPTY_CANDIDATE_SET", () => {
+    expect(EMPTY_CANDIDATE_SET).toEqual({
+      candidates: [],
+      fitHints: [],
+      index: 0,
+      announceShortcut: false,
+    });
+  });
+
+  it("singleCandidateSet never queues the shortcut", () => {
+    expect(singleCandidateSet("hello")).toEqual({
+      candidates: ["hello"],
+      fitHints: [null],
+      index: 0,
+      announceShortcut: false,
+    });
+  });
+});
+
 describe("isModifierOnlyKey", () => {
   it("is true for every modifier key by itself", () => {
     expect(isModifierOnlyKey("Alt")).toBe(true);
@@ -2371,7 +2488,7 @@ describe("cycleShortcutLabel", () => {
 });
 
 describe("candidateAnnouncement", () => {
-  it("announces 'N of total' (not the visible slash) plus the shortcut when there's something to cycle", () => {
+  it("announces 'N of total' (not the visible slash) plus the shortcut, with a period before it, when there's something to cycle", () => {
     const msg = candidateAnnouncement({
       index: 1,
       total: 3,
@@ -2380,7 +2497,7 @@ describe("candidateAnnouncement", () => {
       isMac: false,
     });
     expect(msg).toBe(
-      "Suggestion 2 of 3: I made my way back home Alt+] for the next suggestion.",
+      "Suggestion 2 of 3: I made my way back home. Alt+] for the next suggestion.",
     );
   });
 
@@ -2406,6 +2523,35 @@ describe("candidateAnnouncement", () => {
       isMac: false,
     });
     expect(msg).toBe("Suggestion: I made my way back home. May not rhyme.");
+  });
+
+  // R5 review nit: never a double period when the text itself already ends
+  // with one.
+  it("doesn't double the period when the text already ends with one", () => {
+    const msg = candidateAnnouncement({
+      index: 1,
+      total: 3,
+      text: "I made my way back home.",
+      fitHint: null,
+      isMac: false,
+    });
+    expect(msg).toBe(
+      "Suggestion 2 of 3: I made my way back home. Alt+] for the next suggestion.",
+    );
+  });
+
+  // R5 review nit: the shortcut sentence is only worth announcing the
+  // first time a candidate set is shown.
+  it("omits the shortcut sentence when includeShortcut is false, even with 2+ candidates", () => {
+    const msg = candidateAnnouncement({
+      index: 1,
+      total: 3,
+      text: "I made my way back home",
+      fitHint: null,
+      isMac: false,
+      includeShortcut: false,
+    });
+    expect(msg).toBe("Suggestion 2 of 3: I made my way back home");
   });
 });
 
@@ -2467,7 +2613,7 @@ describe("rankLineCandidates", () => {
     ]);
   });
 
-  it("keeps the single best-ranked candidate with fitHint 'may not fit the line' when both rhyme and length fail", () => {
+  it("keeps up to 3 best-ranked candidates (not just 1) when every one fails, best-ranked first", () => {
     const result = rankLineCandidates(
       [
         "I turned away into the light", // none, 8 syllables (farther from target)
@@ -2481,10 +2627,46 @@ describe("rankLineCandidates", () => {
       },
     );
 
-    expect(result.fitHint).toBe("may not fit the line");
-    expect(result.candidates).toHaveLength(1);
+    expect(result.candidates).toHaveLength(3);
     expect(result.candidates[0].text).toBe("Nothing stays the same at night");
     expect(result.candidates[0].rhyme).toBe("none");
+    expect(result.fitHint).toBe("may not fit the line");
+    // Every one of the three also missed both rhyme and length here, so
+    // they all share the same hint — the mixed-hints case right below
+    // covers candidates that each fail for a DIFFERENT reason.
+    expect(
+      result.candidates.every((c) => c.fitHint === "may not fit the line"),
+    ).toBe(true);
+    expect(result.candidates.every((c) => c.passes === false)).toBe(true);
+  });
+
+  it("gives each kept-but-failing candidate its OWN fitHint, not the top candidate's", () => {
+    const result = rankLineCandidates(
+      [
+        "Nothing left but a feeling known", // slant rhyme (known/home), 8 syllables -> length-only miss
+        "I turned away tonight", // no rhyme (tonight/home), 6 syllables -> rhyme-only miss
+        "I wandered off into the dark", // no rhyme, 8 syllables -> both miss
+      ],
+      {
+        mode: "next_line",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "home", syllables: [6, 6] },
+      },
+    );
+
+    expect(result.candidates.map((c) => c.text)).toEqual([
+      "Nothing left but a feeling known",
+      "I turned away tonight",
+      "I wandered off into the dark",
+    ]);
+    expect(result.candidates.map((c) => c.fitHint)).toEqual([
+      "may not match the length",
+      "may not rhyme",
+      "may not fit the line",
+    ]);
+    // The top-level fitHint mirrors the BEST candidate's, for callers that
+    // only care about candidates[0] (e.g. the eval runner).
+    expect(result.fitHint).toBe("may not match the length");
   });
 
   it("flags fitHint 'may not rhyme' when only the rhyme target is missed (length ok / unset)", () => {
@@ -2528,6 +2710,129 @@ describe("rankLineCandidates", () => {
     );
     expect(result.candidates).toHaveLength(1);
     expect(result.candidates[0].text).toBe("I made my way back home");
+  });
+
+  // R5 review nit: the dedupe key also ignores punctuation now.
+  it("dedupes candidates that differ only in punctuation", () => {
+    const result = rankLineCandidates(["Alone.", "alone", "ALONE!"], {
+      mode: "alternative",
+      lyrics: "",
+      target: { lang: "en" },
+    });
+    expect(result.candidates).toHaveLength(1);
+  });
+
+  // R5 review blocker 1 (#125 regression): a completion candidate that
+  // echoes text the writer already has after the cursor must be trimmed
+  // before ranking, not inserted verbatim as a duplicate.
+  describe("completion: trims an echoed after-cursor tail before ranking", () => {
+    it("trims the exact repro — cursor before ' tonight', reply echoes it back", () => {
+      const result = rankLineCandidates([" home alone tonight"], {
+        mode: "completion",
+        textBeforeCursor: "I walked",
+        textAfterCursor: " tonight",
+        lyrics: "",
+        target: { lang: "en" },
+      });
+      expect(result.candidates).toHaveLength(1);
+      expect(result.candidates[0].text).toBe(" home alone");
+    });
+
+    it("drops a candidate that becomes empty once the echoed tail is trimmed", () => {
+      const result = rankLineCandidates([" tonight", " home alone"], {
+        mode: "completion",
+        textBeforeCursor: "I walked",
+        textAfterCursor: " tonight",
+        lyrics: "",
+        target: { lang: "en" },
+      });
+      expect(result.candidates.map((c) => c.text)).toEqual([" home alone"]);
+    });
+
+    it("leaves a candidate untouched when there's no after-cursor text", () => {
+      const result = rankLineCandidates([" home alone"], {
+        mode: "completion",
+        textBeforeCursor: "I walked",
+        textAfterCursor: "",
+        lyrics: "",
+        target: { lang: "en" },
+      });
+      expect(result.candidates[0].text).toBe(" home alone");
+    });
+
+    it("only applies to completion mode, not next_line/alternative", () => {
+      const result = rankLineCandidates(["I walked home tonight"], {
+        mode: "next_line",
+        textAfterCursor: " tonight",
+        lyrics: "",
+        target: { lang: "en" },
+      });
+      // A whole-line mode's candidate is never trimmed against
+      // textAfterCursor — it isn't a continuation of anything.
+      expect(result.candidates[0].text).toBe("I walked home tonight");
+    });
+  });
+
+  // R5 review blocker 2: completion candidates are scored (rhyme/end word)
+  // on the resulting WHOLE line, not the bare fragment — the real end word
+  // can live in the after-cursor text.
+  describe("completion: rhyme is judged on the joined whole line", () => {
+    it("mid-word completion rhymes on the reconstructed word, not the fragment", () => {
+      // prev line ends "...phone"; current line before cursor: "I sat there all alo"
+      const result = rankLineCandidates(
+        ["ne", "ne by the door", " and floor"],
+        {
+          mode: "completion",
+          textBeforeCursor: "I sat there all alo",
+          textAfterCursor: "",
+          lyrics: "",
+          target: { lang: "en", rhymeWith: "phone" },
+        },
+      );
+      // 'ne' -> "...all alone" perfectly rhymes with "phone" and must win;
+      // ' and floor' -> "...all alo and floor" (ends "floor") must not.
+      expect(result.candidates[0].text).toBe("ne");
+      expect(result.candidates[0].rhyme).toBe("perfect");
+      expect(result.candidates.map((c) => c.text)).not.toContain(" and floor");
+    });
+
+    it("after-cursor text supplies the real end word for rhyme scoring", () => {
+      // Cursor sits before " tonight"; the candidate's own last word
+      // ("alone") must NOT be what's scored — "tonight" is.
+      const result = rankLineCandidates([" home alone"], {
+        mode: "completion",
+        textBeforeCursor: "I walked",
+        textAfterCursor: " tonight",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "night" },
+      });
+      expect(result.candidates[0].rhyme).toBe("perfect");
+    });
+
+    it("a plain word-boundary join (no mid-word glue) still scores the joined line", () => {
+      const result = rankLineCandidates(["home"], {
+        mode: "completion",
+        textBeforeCursor: "I walked",
+        textAfterCursor: "",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "home" },
+      });
+      expect(result.candidates[0].rhyme).toBe("perfect");
+    });
+
+    it("Hebrew: the real end word after a mid-word Hebrew completion is scored", () => {
+      // "שלו" + "ם" (a final-form letter) glues into "שלום" — rhymes with
+      // "חלום", but only once joined; the bare fragment "ם" alone doesn't.
+      const result = rankLineCandidates(["ם"], {
+        mode: "completion",
+        textBeforeCursor: "הלכתי לישון וחלמתי שלו",
+        textAfterCursor: "",
+        lyrics: "",
+        target: { lang: "he", rhymeWith: "חלום" },
+      });
+      expect(result.candidates[0].text).toBe("ם");
+      expect(result.candidates[0].rhyme).toBe("perfect");
+    });
   });
 
   it("drops a candidate that's a verbatim copy of an existing lyric line", () => {
