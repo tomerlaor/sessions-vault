@@ -22,6 +22,18 @@ export async function checkpointDb(): Promise<void> {
 // export) — lets tests/db-client-lyric-span.test.ts exercise the guarded
 // ALTER TABLE statements against a hand-rolled fake instead of a real
 // @tauri-apps/plugin-sql Database.
+async function hasColumn(
+  raw: Database,
+  table: string,
+  column: string,
+): Promise<boolean> {
+  const cols = await raw.select<{ name: string }[]>(
+    `PRAGMA table_info(${table})`,
+    [],
+  );
+  return (cols ?? []).some((c) => c.name === column);
+}
+
 export async function runMigrations(raw: Database): Promise<void> {
   // Recover any WAL data left uncommitted by a previous unclean shutdown
   await raw.execute(`PRAGMA wal_checkpoint(FULL)`, []);
@@ -206,17 +218,16 @@ export async function runMigrations(raw: Database): Promise<void> {
   );
 
   // T3 (#91): links a style event to the ai_spans row (ai-traces.db) that
-  // produced its suggestion, when tracing was on at the time.
-  try {
+  // produced its suggestion, when tracing was on at the time. Check
+  // PRAGMA table_info first and only ALTER when the column is missing —
+  // catching "duplicate column name" is brittle because plugin-sql's
+  // error text is not a stable contract, and a mismatch would abort
+  // every later migration.
+  if (!(await hasColumn(raw, "lyric_style_events", "span_id"))) {
     await raw.execute(
       `ALTER TABLE lyric_style_events ADD COLUMN span_id TEXT`,
       [],
     );
-  } catch (err) {
-    // Only the already-migrated case is expected; anything else (disk
-    // I/O, a locked database, a typo in the SQL) must surface.
-    const message = err instanceof Error ? err.message : String(err);
-    if (!/duplicate column name/i.test(message)) throw err;
   }
 
   await raw.execute(
