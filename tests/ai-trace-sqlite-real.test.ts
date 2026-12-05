@@ -3,11 +3,16 @@
 // BEGIN/COMMIT, set-based deletes, chunked multi-row INSERTs), but they
 // can't prove those statements actually behave correctly against real
 // SQLite when spread across several physical connections the way
-// tauri-plugin-sql's pool spreads them. Node 24 ships `node:sqlite`
-// (DatabaseSync) — no new dependency — so this file builds a tiny pool of
-// 3 separate connections to the same temp-file database and round-robins
-// statements across them, the same way sqlx's pool does, then runs the
-// store's real flush/clearAll/prune logic against it.
+// tauri-plugin-sql's pool spreads them. `node:sqlite` (DatabaseSync)
+// shipped in Node 22.5 — no new dependency — so this file builds a tiny
+// pool of 3 separate connections to the same temp-file database and
+// round-robins statements across them, the same way sqlx's pool does,
+// then runs the store's real flush/clearAll/prune logic against it.
+//
+// CI (.github/workflows/ci.yml) uses `node-version: 22`, which resolves
+// to a current 22.x (>= 22.5), so these tests run in CI. They skip on
+// Node 20 (used in some local environments) because `node:sqlite` is
+// not built in there; that is intentional, not a CI gap.
 import { describe, it, expect, afterEach } from "vitest";
 import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,13 +21,14 @@ import { join } from "node:path";
 import {
   SqliteTraceStore,
   RETENTION_DAYS,
+  ORPHAN_OUTCOME_GRACE_MS,
 } from "../src/lib/ai-trace/sqlite-store";
 import { runMigrations, ensureMeta } from "../src/db/trace-client";
 import type { TraceDb } from "../src/db/trace-client";
 import type { OutcomeRecord, SpanRecord } from "../src/lib/ai-trace/types";
 
-// node:sqlite is built into Node >= 22.5. Load it lazily so this file is
-// skipped (not a failing import) on older Node versions.
+// node:sqlite is built into Node >= 22.5 (CI uses Node 22). Load it
+// lazily so this file is skipped (not a failing import) on Node 20.
 type DatabaseSyncCtor = typeof import("node:sqlite").DatabaseSync;
 let DatabaseSync: DatabaseSyncCtor | undefined;
 try {
@@ -487,6 +493,43 @@ describe.skipIf(!DatabaseSync)(
         "buffered-not-yet-flushed:0",
         "fresh-1:0",
       ]);
+    });
+
+    it("(h) prune deletes leftover outcomes whose span is gone and older than the grace window (Clear log while a suggestion was still on screen), but keeps a fresh spannless outcome", async () => {
+      await setup();
+      const store = new SqliteTraceStore(async () => db);
+      stores.push(store);
+
+      const staleAt = Date.now() - ORPHAN_OUTCOME_GRACE_MS - 5_000;
+      const freshAt = Date.now();
+      await db.execute(
+        `INSERT INTO ai_outcomes (suggestion_id, span_id, candidate_index, outcome, tag, decided_at, latency_to_decision_ms)
+       VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+        [
+          "stale-orphan:0",
+          "already-cleared",
+          0,
+          "expired",
+          null,
+          staleAt,
+          600_000,
+          "fresh-orphan:0",
+          "buffered-not-yet-flushed",
+          0,
+          "dismissed",
+          null,
+          freshAt,
+          10,
+        ],
+      );
+
+      await store.prune();
+
+      const remaining = await db.select<{ suggestion_id: string }[]>(
+        `SELECT suggestion_id FROM ai_outcomes ORDER BY suggestion_id`,
+        [],
+      );
+      expect(remaining.map((r) => r.suggestion_id)).toEqual(["fresh-orphan:0"]);
     });
   },
 );

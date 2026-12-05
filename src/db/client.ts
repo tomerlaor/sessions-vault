@@ -212,7 +212,12 @@ export async function runMigrations(raw: Database): Promise<void> {
       `ALTER TABLE lyric_style_events ADD COLUMN span_id TEXT`,
       [],
     );
-  } catch {}
+  } catch (err) {
+    // Only the already-migrated case is expected; anything else (disk
+    // I/O, a locked database, a typo in the SQL) must surface.
+    const message = err instanceof Error ? err.message : String(err);
+    if (!/duplicate column name/i.test(message)) throw err;
+  }
 
   await raw.execute(
     `CREATE TABLE IF NOT EXISTS lyric_style_profile (

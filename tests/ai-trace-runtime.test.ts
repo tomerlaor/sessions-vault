@@ -23,6 +23,14 @@ vi.mock("../src/db/trace-client", () => ({
   rotateInstallSalt: rotateInstallSaltMock,
 }));
 
+const { clearStyleEventSpanIdsMock } = vi.hoisted(() => ({
+  clearStyleEventSpanIdsMock: vi.fn(),
+}));
+
+vi.mock("../src/db/queries/lyrics-ai", () => ({
+  clearStyleEventSpanIds: clearStyleEventSpanIdsMock,
+}));
+
 import {
   getActiveTraceStore,
   clearAiActivityLog,
@@ -55,6 +63,8 @@ beforeEach(() => {
   getTraceDbMock.mockReset();
   getInstallSaltMock.mockReset();
   rotateInstallSaltMock.mockReset();
+  clearStyleEventSpanIdsMock.mockReset();
+  clearStyleEventSpanIdsMock.mockResolvedValue(undefined);
   resetTraceRuntimeForTests();
 });
 
@@ -171,6 +181,7 @@ describe("setKeepAiActivityLog", () => {
     expect(calls.some((c) => c.sql === "DELETE FROM ai_outcomes")).toBe(true);
     expect(calls.some((c) => c.sql.includes("ai_trace_meta"))).toBe(false);
     expect(rotateInstallSaltMock).toHaveBeenCalled();
+    expect(clearStyleEventSpanIdsMock).toHaveBeenCalled();
   });
 
   it("never opens ai-traces.db when turning off a setting that was already off and never touched this session (nit, #118)", async () => {
@@ -235,6 +246,7 @@ describe("clearAiActivityLog", () => {
 
     expect(calls.some((c) => c.sql === "DELETE FROM ai_spans")).toBe(true);
     expect(rotateInstallSaltMock).toHaveBeenCalled();
+    expect(clearStyleEventSpanIdsMock).toHaveBeenCalled();
   });
 });
 

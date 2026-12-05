@@ -9,7 +9,10 @@ interface Call {
 
 const ALTER_SQL = "ALTER TABLE lyric_style_events ADD COLUMN span_id TEXT";
 
-function makeFakeRaw(failOn: Set<string> = new Set()): {
+function makeFakeRaw(
+  failOn: Set<string> = new Set(),
+  errorFor: Map<string, Error> = new Map(),
+): {
   raw: Database;
   calls: Call[];
 } {
@@ -17,6 +20,7 @@ function makeFakeRaw(failOn: Set<string> = new Set()): {
   const raw = {
     async execute(sql: string, params: unknown[]) {
       calls.push({ sql, params });
+      if (errorFor.has(sql)) throw errorFor.get(sql);
       if (failOn.has(sql)) throw new Error("duplicate column name: span_id");
       return { rowsAffected: 0, lastInsertId: 0 };
     },
@@ -45,5 +49,14 @@ describe("runMigrations — lyric_style_events.span_id guarded ALTER (T3, #91)",
     const { raw } = makeFakeRaw(new Set([ALTER_SQL]));
 
     await expect(runMigrations(raw)).resolves.toBeUndefined();
+  });
+
+  it("re-throws unexpected ALTER errors rather than swallowing them", async () => {
+    const { raw } = makeFakeRaw(
+      new Set(),
+      new Map([[ALTER_SQL, new Error("database is locked")]]),
+    );
+
+    await expect(runMigrations(raw)).rejects.toThrow("database is locked");
   });
 });

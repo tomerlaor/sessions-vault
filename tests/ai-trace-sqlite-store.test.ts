@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   SqliteTraceStore,
   RETENTION_DAYS,
+  ORPHAN_OUTCOME_GRACE_MS,
   RETENTION_MAX_SPANS,
   FLUSH_INTERVAL_MS,
   FLUSH_BATCH_SIZE,
@@ -211,14 +212,47 @@ describe("SqliteTraceStore", () => {
     expect(calls.some((c) => c.sql.includes("ai_payloads"))).toBe(false);
   });
 
-  it("prune() is a no-op (no DELETEs) when nothing is beyond the retention window — never deletes attempts whose span just isn't flushed yet (nit, #118)", async () => {
+  it("prune() skips retention DELETEs when nothing is beyond the window — never deletes attempts whose span just isn't flushed yet (nit, #118)", async () => {
     const { db, calls } = makeFakeDb([]);
     const store = makeStore(async () => db);
     calls.length = 0;
 
     await store.prune();
 
-    expect(calls.some((c) => c.sql.startsWith("DELETE"))).toBe(false);
+    expect(calls.some((c) => c.sql.startsWith("DELETE FROM ai_spans"))).toBe(
+      false,
+    );
+    expect(calls.some((c) => c.sql.startsWith("DELETE FROM ai_attempts"))).toBe(
+      false,
+    );
+    // Orphan-outcome cleanup still runs (Clear-log leftovers), but only
+    // for outcomes older than the grace window, not for a spannless
+    // attempt/outcome whose span is still in the buffer.
+    const orphanDelete = calls.find(
+      (c) =>
+        c.sql.startsWith("DELETE FROM ai_outcomes") && c.sql.includes("NOT IN"),
+    );
+    expect(orphanDelete).toBeDefined();
+    const [graceCutoff] = orphanDelete!.params as [number];
+    expect(
+      Math.abs(graceCutoff - (Date.now() - ORPHAN_OUTCOME_GRACE_MS)),
+    ).toBeLessThan(5000);
+  });
+
+  it("prune() drops leftover outcomes whose span is gone and older than the grace window", async () => {
+    const { db, calls } = makeFakeDb([]);
+    const store = makeStore(async () => db);
+    calls.length = 0;
+
+    await store.prune();
+
+    const orphanDelete = calls.find(
+      (c) =>
+        c.sql.startsWith("DELETE FROM ai_outcomes") &&
+        c.sql.includes("NOT IN (SELECT span_id FROM ai_spans)") &&
+        c.sql.includes("decided_at <"),
+    );
+    expect(orphanDelete).toBeDefined();
   });
 
   it("prunes automatically every 500 inserts", async () => {

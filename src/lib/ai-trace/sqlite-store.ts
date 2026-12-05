@@ -29,6 +29,12 @@ export const RETENTION_MAX_SPANS = 20000;
 export const FLUSH_INTERVAL_MS = 2000;
 export const FLUSH_BATCH_SIZE = 50;
 export const PRUNE_EVERY_N_INSERTS = 500;
+// Outcomes whose span row is gone (typically written after "Clear log"
+// while a suggestion was still on screen) are dropped once they're older
+// than this. A short grace window leaves not-yet-flushed spans time to
+// land, matching the #118 rule that prune must not sweep an outcome
+// whose span is still sitting in the in-memory buffer.
+export const ORPHAN_OUTCOME_GRACE_MS = 60_000;
 
 // SQLite's own bound-parameter ceiling is 32766; MAX_BOUND_PARAMS stays
 // comfortably under that, and MAX_ROWS_PER_INSERT caps how large a single
@@ -534,23 +540,33 @@ export class SqliteTraceStore implements TraceStore {
         `${DOOMED_SPAN_IDS_SQL} LIMIT 1`,
         params,
       );
-      if (probe.length === 0) return;
+      if (probe.length > 0) {
+        await this.trySecureDelete(db);
+        // Children first, while ai_spans still holds the rows the subquery
+        // needs to identify them; ai_spans itself last.
+        await db.execute(
+          `DELETE FROM ai_attempts WHERE span_id IN (${DOOMED_SPAN_IDS_SQL})`,
+          params,
+        );
+        await db.execute(
+          `DELETE FROM ai_outcomes WHERE span_id IN (${DOOMED_SPAN_IDS_SQL})`,
+          params,
+        );
+        await db.execute(
+          `DELETE FROM ai_spans WHERE started_at < ? OR span_id IN (
+             SELECT span_id FROM ai_spans ORDER BY started_at DESC LIMIT -1 OFFSET ?
+           )`,
+          params,
+        );
+      }
+      // Always also drop leftover outcomes whose span is gone and are
+      // older than the grace window (Clear log while a suggestion was
+      // still on screen). Fresh spannless outcomes — span still in the
+      // buffer — are left alone, same as orphan attempts (#118).
       await this.trySecureDelete(db);
-      // Children first, while ai_spans still holds the rows the subquery
-      // needs to identify them; ai_spans itself last.
       await db.execute(
-        `DELETE FROM ai_attempts WHERE span_id IN (${DOOMED_SPAN_IDS_SQL})`,
-        params,
-      );
-      await db.execute(
-        `DELETE FROM ai_outcomes WHERE span_id IN (${DOOMED_SPAN_IDS_SQL})`,
-        params,
-      );
-      await db.execute(
-        `DELETE FROM ai_spans WHERE started_at < ? OR span_id IN (
-           SELECT span_id FROM ai_spans ORDER BY started_at DESC LIMIT -1 OFFSET ?
-         )`,
-        params,
+        `DELETE FROM ai_outcomes WHERE span_id NOT IN (SELECT span_id FROM ai_spans) AND decided_at < ?`,
+        [Date.now() - ORPHAN_OUTCOME_GRACE_MS],
       );
       // auto_vacuum=INCREMENTAL (set at migration time) means this reclaims
       // the pages the deletes above just freed without a full VACUUM (M2,

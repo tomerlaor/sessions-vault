@@ -11,6 +11,7 @@ import {
   getTraceDb,
   rotateInstallSalt,
 } from "../../db/trace-client";
+import { clearStyleEventSpanIds } from "../../db/queries/lyrics-ai";
 import { SqliteTraceStore } from "./sqlite-store";
 import type { OutcomeRecord, TraceStore } from "./types";
 
@@ -100,7 +101,18 @@ export async function clearAiActivityLog(): Promise<{ ok: boolean }> {
   // the same thing; calling it again here is what lets a concurrent
   // setKeepAiActivityLog(false) path see the bump immediately too.
   store.bumpGeneration();
-  return store.clearAll();
+  const result = await store.clearAll();
+  // lyric_style_events lives in sessions.db, not ai-traces.db. Null the
+  // pointers so they don't keep referring to span rows we just deleted,
+  // matching the Settings copy ("Turning this off deletes the existing
+  // log."). Best-effort: a failure here must not flip a successful clear
+  // into an error.
+  try {
+    await clearStyleEventSpanIds();
+  } catch {
+    // ignore
+  }
+  return result;
 }
 
 // Number of logged spans, for the "Keep AI activity log" row (confirm-on-
