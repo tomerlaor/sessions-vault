@@ -356,8 +356,11 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
 
     useEffect(() => {
       if (!cfg.enabled || !aiConfig || project.aiOptOut) {
+        supersedeOpenSuggestions();
         setGhostText("");
         setCurrentSuggestion(null);
+        currentSuggestionSpanIdRef.current = null;
+        setPopupItems([]);
         setStatus("idle");
         return;
       }
@@ -386,8 +389,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         const lineTextBeforeCursor = draft.slice(lineStart, selectionStart);
 
         if (isBlankContext(draft)) {
+          supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
+          currentSuggestionSpanIdRef.current = null;
           setPopupItems([]);
           setStatus("idle");
           return;
@@ -436,8 +441,13 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           // In popup display mode the popup prompt already lists several
           // next_word options alongside the other modes.
           // Several candidates (one rhyming), shown in the suggestion list.
+          // Resolve whatever is still on screen before we clear it, so a
+          // later abort/empty/error does not leave the old suggestion to
+          // expire at unmount hours later (Engineer review of #140).
+          supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
+          currentSuggestionSpanIdRef.current = null;
           setPopupItems([]);
           setStatus("loading");
           try {
@@ -491,6 +501,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               baseInput,
             );
             if (options.length === 0) {
+              supersedeOpenSuggestions();
               setStatus("idle");
               return;
             }
@@ -604,8 +615,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             }
           }
         } else if (mode !== "next_word") {
+          supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
+          currentSuggestionSpanIdRef.current = null;
           setStatus("loading");
           try {
             const { system, prompt } = buildLyricsSuggestionPrompt({
@@ -706,8 +719,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               // quote/fence) isn't a real suggestion — go idle rather than
               // "ready" with nothing to show, and don't record the
               // signature so a retry on the same input can still run.
+              supersedeOpenSuggestions();
               setGhostText("");
               setCurrentSuggestion(null);
+              currentSuggestionSpanIdRef.current = null;
               setStatus("idle");
             }
           } catch (err) {
@@ -871,8 +886,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         if (spanId) {
           outcomeId = suggestionId(spanId, candidateIndex);
           const kind = cfg.feedbackMode === "tagged" ? "rejected" : "dismissed";
-          const record = outcomeTracker.decide(outcomeId, kind);
-          if (record) void recordAiOutcome(record);
+          const { decided, superseded } =
+            outcomeTracker.decideAndSupersedeSiblings(outcomeId, kind);
+          if (decided) void recordAiOutcome(decided);
+          for (const record of superseded) void recordAiOutcome(record);
         }
 
         if (cfg.feedbackMode === "tagged") {
@@ -901,6 +918,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           tagTimerRef.current = setTimeout(() => {
             setTagChipVisible(false);
             setPendingTagEventId(null);
+            if (outcomeId) outcomeTracker.release(outcomeId);
             setPendingOutcomeId(null);
           }, 3000);
         }
