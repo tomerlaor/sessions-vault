@@ -4,7 +4,7 @@
 
 ### Features
 
-* rename the app from SessionsVault to SeshKi (display name only; package/crate names, bundle identifier, and keychain service names are unchanged)
+* rename the app from SessionsVault to SeshKi (display name only; package/crate names, bundle identifier, and keychain service names are unchanged). Upgrading from SessionsVault? Delete SessionsVault.app from Applications after installing SeshKi. Your projects, settings and keys carry over automatically — the bundle identifier is unchanged, so the data stays in place.
 
 ### Build
 

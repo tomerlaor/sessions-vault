@@ -21,7 +21,7 @@ labels: bug
 ## Environment
 
 - OS: <!-- e.g. macOS 14.4, Windows 11 -->
-- SessionsVault version: <!-- e.g. v0.2.0 -->
+- SeshKi version: <!-- e.g. v0.2.0 -->
 - DAW (if relevant): <!-- e.g. Ableton Live 11.3 -->
 
 ## Logs / screenshots
