@@ -444,7 +444,8 @@ mod tests {
 
     // RUSTSEC-2026-0194: quick-xml's default Attributes iterator checks for
     // duplicate names with quadratic cost. A tag with many attributes must
-    // not cause parse() to blow up.
+    // not cause parse() to blow up. The extras come before MajorVersion so
+    // the search cannot break early and skip the slow path.
     #[test]
     fn parses_many_attributes_quickly() {
         let mut attrs = String::new();
@@ -452,7 +453,7 @@ mod tests {
             attrs.push_str(&format!(" a{i}=\"\""));
         }
         let xml = format!(
-            r#"<?xml version="1.0"?><Ableton MajorVersion="11"{attrs}><LiveSet></LiveSet></Ableton>"#
+            r#"<?xml version="1.0"?><Ableton{attrs} MajorVersion="11"><LiveSet></LiveSet></Ableton>"#
         );
         let (_dir, path) = make_als_file(&xml);
 

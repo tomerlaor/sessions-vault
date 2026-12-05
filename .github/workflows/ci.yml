@@ -94,8 +94,6 @@ jobs:
   rust-advisories:
     name: Rust — cargo-deny advisories
     runs-on: ubuntu-latest
-    # Advisory findings should be visible but must not block the PR.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
