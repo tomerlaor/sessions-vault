@@ -2796,9 +2796,13 @@ describe("rankLineCandidates", () => {
       expect(result.candidates.map((c) => c.text)).not.toContain(" and floor");
     });
 
-    it("after-cursor text supplies the real end word for rhyme scoring", () => {
-      // Cursor sits before " tonight"; the candidate's own last word
-      // ("alone") must NOT be what's scored — "tonight" is.
+    it("after-cursor text fixes the line's end word, so rhyme is skipped rather than scored against it (R5 review nit 1)", () => {
+      // Cursor sits before " tonight". The line's real end word is
+      // "tonight", not the candidate's own last word ("alone") — but
+      // "tonight" was never something THIS candidate produced, so it gets
+      // no rhyme credit (or blame) either way: rhyme is "none" and
+      // rhymeOk is vacuously true, even though "tonight" would in fact
+      // perfectly rhyme with "night".
       const result = rankLineCandidates([" home alone"], {
         mode: "completion",
         textBeforeCursor: "I walked",
@@ -2806,7 +2810,9 @@ describe("rankLineCandidates", () => {
         lyrics: "",
         target: { lang: "en", rhymeWith: "night" },
       });
-      expect(result.candidates[0].rhyme).toBe("perfect");
+      expect(result.candidates[0].rhyme).toBe("none");
+      expect(result.candidates[0].passes).toBe(true);
+      expect(result.candidates[0].fitHint).toBeNull();
     });
 
     it("a plain word-boundary join (no mid-word glue) still scores the joined line", () => {
@@ -2832,6 +2838,138 @@ describe("rankLineCandidates", () => {
       });
       expect(result.candidates[0].text).toBe("ם");
       expect(result.candidates[0].rhyme).toBe("perfect");
+      // R5 review should-fix 2: syllables are counted on the joined whole
+      // line ("הלכתי לישון וחלמתי שלום", 11) too, not the bare fragment
+      // "ם" alone (1) — the same fragment-vs-joined-line gap as English.
+      expect(result.candidates[0].syllables).toBe(11);
+    });
+  });
+
+  // R5 review should-fix 1+2: computeCandidateTarget now hands completion
+  // the FULL-LINE syllable range (not a remaining budget), and
+  // rankLineCandidates scores candidates' syllables on the joined whole
+  // line to match — before this fix the two were comparing different
+  // units (a remaining budget vs. a bare-fragment count), which both
+  // over- and under-counted depending on where the cursor sat.
+  describe("completion: syllables are scored on the joined whole line, not the bare fragment", () => {
+    it("mid-word: 'ne' completing 'alo' is scored on the whole line (6), not the fragment (1)", () => {
+      // prev line ends "...phone" (AABB), current line before cursor:
+      // "I sat there all alo". Full-line target [4,7] brackets the
+      // 6-syllable finished line "I sat there all alone".
+      const result = rankLineCandidates(["ne", "ne by the door", " and cold"], {
+        mode: "completion",
+        textBeforeCursor: "I sat there all alo",
+        textAfterCursor: "",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "phone", syllables: [4, 7] },
+      });
+      // 'ne' -> "I sat there all alone": perfect rhyme (phone/alone) and
+      // in range, so it's the only passing candidate.
+      expect(result.candidates.map((c) => c.text)).toEqual(["ne"]);
+      expect(result.candidates[0].rhyme).toBe("perfect");
+      // The fragment "ne" alone is 1 syllable; the prefix "I sat there
+      // all alo" is 5 by a naive per-piece count. Neither of those (nor
+      // any sum of them) is what gets compared to the target — only the
+      // whole joined line's count (6) is.
+      expect(result.candidates[0].syllables).toBe(6);
+      // 'ne by the door' -> "...all alone by the door" (door/phone: no
+      // rhyme) and ' and cold' -> "...all alo and cold" (a dangling,
+      // unfinished "alo" ahead of "cold" — see the mid-word dangling-
+      // fragment describe block below) must not win.
+      expect(result.candidates.map((c) => c.text)).not.toContain(
+        "ne by the door",
+      );
+      expect(result.candidates.map((c) => c.text)).not.toContain(" and cold");
+    });
+
+    it("after-cursor: budgets against the FULL line, catching an over-length candidate the fragment-only budget let through", () => {
+      // Line "I walked | alone" — cursor sits before " alone". A
+      // full-line target of [5,8] is what nextLineTargets would give a
+      // ~6-syllable reference line a couple syllables either side of.
+      const result = rankLineCandidates([" home", " along the dusty road"], {
+        mode: "completion",
+        textBeforeCursor: "I walked",
+        textAfterCursor: " alone",
+        lyrics: "",
+        target: { lang: "en", syllables: [5, 8] },
+      });
+      // " home" -> "I walked home alone" = 5 syllables, in range.
+      // " along the dusty road" -> "I walked along the dusty road alone"
+      // = 10 syllables, over the full-line max of 8 — the fragment
+      // " along the dusty road" alone is only 6 syllables, which the old
+      // fragment-only count would have let through against a remaining
+      // budget that ignored the already-typed " alone".
+      expect(result.candidates.map((c) => c.text)).toEqual([" home"]);
+      expect(result.candidates[0].syllables).toBe(5);
+    });
+
+    it("word boundary, nothing after the cursor: unchanged regression case", () => {
+      const result = rankLineCandidates(["home"], {
+        mode: "completion",
+        textBeforeCursor: "I walked",
+        textAfterCursor: "",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "home", syllables: [2, 4] },
+      });
+      expect(result.candidates[0].rhyme).toBe("perfect");
+      // "I walked" + "home" joins as "I walked home" (3 syllables) —
+      // still correct now that the completion target is a full-line
+      // range instead of a remaining budget: with nothing typed after
+      // the cursor and the join starting at a word boundary, the full
+      // line IS exactly prefix + candidate, so this case never actually
+      // depended on the old remaining-budget math either.
+      expect(result.candidates[0].syllables).toBe(3);
+      expect(result.candidates[0].passes).toBe(true);
+    });
+  });
+
+  // R5 review nit 1: the line's end word is already fixed by typed text
+  // after the cursor — the model had no say in it, so rhyme isn't a fair
+  // criterion for THIS candidate and shouldn't be ranked on either.
+  describe("completion: rhyme is skipped when the end word is already typed after the cursor", () => {
+    it("every candidate is spared 'may not rhyme'; a too-long one only gets 'may not match the length'", () => {
+      const result = rankLineCandidates(
+        [" along the dusty road", " down the winding road"],
+        {
+          mode: "completion",
+          textBeforeCursor: "I walked",
+          textAfterCursor: " alone",
+          lyrics: "",
+          // Neither candidate's real end word ("road") rhymes with
+          // "pizza" at all — without the skip, both would ALSO fail
+          // rhyme and get "may not fit the line" instead.
+          target: { lang: "en", rhymeWith: "pizza", syllables: [5, 8] },
+        },
+      );
+      expect(result.candidates.length).toBeGreaterThan(0);
+      for (const c of result.candidates) {
+        expect(c.fitHint).not.toBe("may not rhyme");
+        expect(c.fitHint).not.toBe("may not fit the line");
+        expect(c.fitHint).toBe("may not match the length");
+      }
+    });
+  });
+
+  // R5 review nit 2: mid-word cursor where the candidate starts a NEW word
+  // instead of completing the one the cursor split — the line is left with
+  // a truncated, dangling fragment ("alo") ahead of the candidate's word,
+  // so crediting that word's rhyme as if "alo" flowed into it is wrong.
+  describe("completion: a mid-word candidate that doesn't complete the split word gets no rhyme credit", () => {
+    it("' and cold' after 'alo' no longer slant-rhymes with 'phone'", () => {
+      const result = rankLineCandidates([" and cold"], {
+        mode: "completion",
+        textBeforeCursor: "I sat there all alo",
+        textAfterCursor: "",
+        lyrics: "",
+        // "cold" slant-rhymes with "phone" on its own — the bug this nit
+        // fixes is crediting that match even though "alo and cold" never
+        // forms a coherent line (compare to the "ne"/"alone" candidate in
+        // the describe block above, which DOES complete "alo" and is
+        // scored normally).
+        target: { lang: "en", rhymeWith: "phone" },
+      });
+      expect(result.candidates[0].rhyme).toBe("none");
+      expect(result.candidates[0].fitHint).toBe("may not rhyme");
     });
   });
 
@@ -2937,10 +3075,12 @@ describe("computeCandidateTarget", () => {
     expect(target.syllables).toBeDefined();
   });
 
-  it("completion: remaining syllable target shrinks by what's already typed", () => {
-    // A finished previous line gives nextLineTargets something to base a
-    // full-line syllable range on; remainingSyllableTarget then subtracts
-    // whatever the typed prefix ("I walk") already used.
+  it("completion: uses the FULL-LINE syllable range, not a remaining budget (R5 review should-fix 1)", () => {
+    // A finished previous line gives nextLineTargets a full-line syllable
+    // range; completion's candidate target is now that SAME range — it no
+    // longer shrinks by what's already typed ("I walk"), since
+    // rankLineCandidates scores the joined whole line against it, not the
+    // bare fragment.
     const lyrics = "I walked a long and winding road\nI walk";
     const target = computeCandidateTarget({
       ...baseInput,
@@ -2951,7 +3091,10 @@ describe("computeCandidateTarget", () => {
       selectionStart: lyrics.length,
     });
     expect(target.lang).toBe("en");
-    expect(target.syllables).toBeDefined();
+    // Reference line "I walked a long and winding road" is 8 syllables ->
+    // the same [6,10] range next_line would get for this draft, untouched
+    // by the 2-syllable prefix "I walk".
+    expect(target.syllables).toEqual([6, 10]);
   });
 });
 

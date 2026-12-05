@@ -16,6 +16,7 @@ import {
   type SanitizeMode,
 } from "./lyrics-sanitize";
 import { smartJoinCompletion } from "./lyrics-join";
+import { isKnownEnglishWord } from "./prosody/en";
 
 // Warms the English dictionary on first use of this module so later calls
 // get dictionary-backed rhymes/syllables; every nextLineTargets() call
@@ -579,16 +580,21 @@ function sectionContextLine(
 
 // Completion's remaining-syllable budget: the full target line length (R4's
 // nextLineTargets, based on the previous lines) minus however many
-// syllables the typed prefix already used. Without this the model has no
-// sense of how much room is left and keeps writing a whole new clause past
-// the line (#79 / R6 — the "completions run long" cluster).
+// syllables are ALREADY typed on this line — both before and after the
+// cursor (mid-line editing leaves text on both sides). Without this the
+// model has no sense of how much room is left and keeps writing a whole new
+// clause past the line (#79 / R6 — the "completions run long" cluster).
+// Prompt wording ONLY: computeCandidateTarget validates candidates against
+// the full-line range directly (R5 review should-fix 1), not this
+// remainder, so this function only risks a slightly-off hint in the prompt
+// text, never a wrongly-rejected candidate.
 function remainingSyllableTarget(
-  prefix: string,
+  typed: string,
   fullLineRange: [number, number] | undefined,
   lang: ProsodyLang,
 ): [number, number] | undefined {
   if (!fullLineRange) return undefined;
-  const used = countSyllables(prefix, lang);
+  const used = countSyllables(typed, lang);
   const [min, max] = fullLineRange;
   const remMin = Math.max(0, min - used);
   const remMax = Math.max(remMin + 1, max - used);
@@ -734,8 +740,11 @@ function buildInlineUserPrompt(
       input.selectionStart,
     );
     const targets = nextLineTargets(draft, cursor);
+    // R5 review should-fix 3: budget against everything already typed on
+    // the line, not just the prefix — a candidate still has to flow into
+    // whatever's already typed after the cursor too.
     const remaining = remainingSyllableTarget(
-      input.textBeforeCursor,
+      input.currentLine,
       targets.syllables,
       lang,
     );
@@ -1065,8 +1074,14 @@ export interface CandidateTarget {
 
 // Mirrors exactly the target logic buildInlineUserPrompt already uses to
 // WORD the prompt for each mode, so "what was asked for" and "what's
-// validated" never drift apart — see impliedRhymeTarget/remainingSyllableTarget
-// (completion) and nextLineTargets (next_line) above. `alternative` has no
+// validated" never drift apart — see impliedRhymeTarget and nextLineTargets
+// above. Completion validates against the FULL-LINE range from
+// nextLineTargets, same as next_line — not remainingSyllableTarget's
+// remainder, which is prompt wording only (R5 review should-fix 1): the
+// candidate text rankLineCandidates scores is joined with whatever's
+// already typed before scoring (see rankLineCandidates below), so the
+// target it's compared against has to be the whole line's range too, not a
+// remaining budget that only fits the bare fragment. `alternative` has no
 // rhyme requirement; its syllable target is "about as long as the original
 // line", the same ±2 heuristic used elsewhere in this file.
 export function computeCandidateTarget(
@@ -1081,13 +1096,8 @@ export function computeCandidateTarget(
       input.selectionStart,
     );
     const targets = nextLineTargets(draft, cursor);
-    const syllables = remainingSyllableTarget(
-      input.textBeforeCursor,
-      targets.syllables,
-      lang,
-    );
     const rhyme = impliedRhymeTarget(draft, cursor);
-    return { lang, syllables, rhymeWith: rhyme?.word };
+    return { lang, syllables: targets.syllables, rhymeWith: rhyme?.word };
   }
 
   if (input.mode === "next_line") {
@@ -1257,27 +1267,68 @@ export function rankLineCandidates(
     // "...all alo" with nothing after the cursor: the real end word is
     // "alone", not "ne"; or a candidate that leads into existing
     // after-cursor text, where that text's own last word is what actually
-    // ends the line). Syllables stay on the candidate text alone:
-    // computeCandidateTarget's completion target is a REMAINING budget
-    // (the full line's target minus what the typed prefix already used),
-    // not a whole-line target, so scoring it against the joined line would
-    // compare the wrong units.
+    // ends the line). Syllables are scored on that SAME joined line too
+    // (R5 review should-fix 2) — computeCandidateTarget's completion
+    // target is the full line's range (see its comment above), so the
+    // thing compared against it has to be the full line, not the bare
+    // fragment (which double-counted against the typed prefix and ignored
+    // any already-typed after-cursor text).
     const before = opts.textBeforeCursor ?? "";
     const afterOnLine = opts.textAfterCursor ?? "";
+    const glued =
+      opts.mode === "completion" ? smartJoinCompletion(before, text) : text;
     const joined =
-      opts.mode === "completion"
-        ? before + smartJoinCompletion(before, text) + afterOnLine
-        : text;
+      opts.mode === "completion" ? before + glued + afterOnLine : text;
     const endWord = stripTrailingPunct(lastWord(joined));
-    const rhyme: RankedLineCandidate["rhyme"] = opts.target.rhymeWith
-      ? rhymes(endWord, opts.target.rhymeWith, opts.target.lang)
-      : "none";
-    const syllables = countSyllables(text, opts.target.lang);
+    const syllables = countSyllables(joined, opts.target.lang);
     const syllableOk =
       !opts.target.syllables ||
       (syllables >= opts.target.syllables[0] &&
         syllables <= opts.target.syllables[1]);
-    const rhymeOk = !opts.target.rhymeWith || rhyme !== "none";
+
+    // R5 review nit 1: the end word is already fixed by typed text sitting
+    // after the cursor — the model had no say in it, so rhyme isn't a fair
+    // criterion and ranking by it would be ranking on something the
+    // candidate didn't produce.
+    const hasAfterCursorWord =
+      opts.mode === "completion" && /\S/.test(afterOnLine);
+    // R5 review nit 2: mid-word cursor where the candidate starts a NEW
+    // word (leading whitespace) instead of completing the fragment the
+    // cursor split — the line is left with a truncated, dangling fragment
+    // ("alo") ahead of the candidate's own word, so scoring that word's
+    // rhyme as if "alo" flowed into it ("alo and cold" "rhyming") is
+    // wrong. "Mid-word" has to mean the trailing fragment ISN'T already a
+    // finished word itself (e.g. "walked" before "home" is a completely
+    // ordinary word boundary, even though smartJoinCompletion also adds a
+    // space there) — isKnownEnglishWord is the same dictionary
+    // smartJoinCompletion itself uses to tell the two apart. No Hebrew
+    // dictionary exists to make the same call there (smartJoinCompletion's
+    // own Hebrew heuristics have the documented same blind spot), so this
+    // is English-only; TODO(R5 review): Hebrew dangling-fragment detection
+    // skipped, no simple safe rule without a wordlist.
+    const trailingFragment = /[\p{L}\p{M}']+$/u.exec(before)?.[0] ?? "";
+    const fragmentIsUnfinishedWord =
+      opts.mode === "completion" &&
+      opts.target.lang === "en" &&
+      trailingFragment.length > 0 &&
+      !isKnownEnglishWord(trailingFragment.toLowerCase());
+    const leavesDanglingFragment = fragmentIsUnfinishedWord && /^\s/.test(text);
+
+    let rhyme: RankedLineCandidate["rhyme"];
+    let rhymeOk: boolean;
+    if (hasAfterCursorWord) {
+      rhyme = "none";
+      rhymeOk = true;
+    } else if (leavesDanglingFragment) {
+      rhyme = "none";
+      rhymeOk = !opts.target.rhymeWith;
+    } else {
+      rhyme = opts.target.rhymeWith
+        ? rhymes(endWord, opts.target.rhymeWith, opts.target.lang)
+        : "none";
+      rhymeOk = !opts.target.rhymeWith || rhyme !== "none";
+    }
+
     return {
       text,
       rhyme,
