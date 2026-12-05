@@ -575,7 +575,7 @@ export const LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS = 260;
 
 export const lyricsCandidateItemSchema = z.object({
   text: z.string(),
-  endWord: z.string(),
+  endWord: z.string().optional(),
   intendedRhyme: z.string().optional(),
 });
 
@@ -584,12 +584,24 @@ export const lyricsCandidateItemSchema = z.object({
 // for the instruction text and rankLineCandidates for how the candidates are
 // validated/ranked once they're back. The model's own endWord/intendedRhyme
 // are never trusted for validation — they only help the model reason, same
-// as next_word's kind="rhyme" tag (see verifyNextWordRhymes).
+// as next_word's kind="rhyme" tag (see verifyNextWordRhymes) — so neither is
+// required here, and a model that skips one shouldn't fail the whole
+// response. No upper bound either (R5 review): a model that offers 6+
+// candidates when 3 were asked for must still parse — LYRICS_CANDIDATE_CAP
+// below trims the list locally instead of making that a validation failure
+// (rankLineCandidates already caps what's actually shown at 3).
 export const lyricsCandidatesSchema = z.object({
-  candidates: z.array(lyricsCandidateItemSchema).min(1).max(5),
+  candidates: z.array(lyricsCandidateItemSchema).min(1),
 });
 
 export type LyricsCandidatesObject = z.infer<typeof lyricsCandidatesSchema>;
+
+// A generous local cap, well above what's ever asked for (3) or shown
+// (rankLineCandidates keeps at most 3) — just a backstop against an
+// unbounded reply, applied after parsing rather than as a schema max() so
+// an over-generous model doesn't fail validation and fall through to the
+// lenient generateText retry for nothing.
+export const LYRICS_CANDIDATE_CAP = 8;
 
 const JSON_ONLY_INSTRUCTION =
   "Return only a single JSON object that matches the required schema. No markdown fences and no commentary.";
@@ -1273,7 +1285,7 @@ export async function generateLyricsLineCandidates(
       finishReason: result.finishReason,
     });
     return {
-      candidates: result.object.candidates,
+      candidates: result.object.candidates.slice(0, LYRICS_CANDIDATE_CAP),
       usage: result.usage,
       finishReason: result.finishReason,
     };
@@ -1441,10 +1453,15 @@ const ALL_LYRIC_MODES: [LyricSuggestionMode, ...LyricSuggestionMode[]] = [
   "next_word",
 ];
 
+// mode is a plain string, not z.enum(ALL_LYRIC_MODES) — one item with a
+// mode the caller doesn't recognize (or, via buildPopupSuggestionsSchema
+// below, one that's simply disabled) must not fail validation for the
+// WHOLE response. filterPopupSuggestions is what actually enforces which
+// modes are allowed to show, applied after parsing.
 export const popupSuggestionsSchema = z.object({
   suggestions: z.array(
     z.object({
-      mode: z.enum(ALL_LYRIC_MODES),
+      mode: z.string(),
       text: z.string(),
     }),
   ),
@@ -1452,29 +1469,63 @@ export const popupSuggestionsSchema = z.object({
 
 export type PopupSuggestions = z.infer<typeof popupSuggestionsSchema>;
 
-// R5: the popup's schema is built from the modes the writer actually has
-// enabled, so a model can't hand back (and the UI can't show) a
-// "completion" suggestion when only next_line/alternative are on. Falls
-// back to every mode when `enabledModes` is empty — buildLyricsPopupPrompt
-// is never called with an empty list in practice (determineSuggestionMode
-// returns null first), but an empty z.enum() is invalid, so this keeps the
-// schema always constructible.
+// Shared by buildPopupSuggestionsSchema and generatePopupSuggestions's two
+// filterPopupSuggestions call sites, so both agree on what "enabled" means
+// when the caller passes an empty list — in practice that never happens
+// with a real popup request (determineSuggestionMode returns null before
+// buildLyricsPopupPrompt is ever called with no modes on), so this is a
+// harmless, mutually-consistent fallback rather than a meaningful default.
+function resolvedPopupModes(
+  enabledModes: LyricSuggestionMode[],
+): LyricSuggestionMode[] {
+  return enabledModes.length > 0 ? enabledModes : ALL_LYRIC_MODES;
+}
+
+// R5: built from the modes the writer actually has enabled, so the model is
+// given a concrete, dynamic target. The schema itself no longer REJECTS a
+// disabled/unknown mode (that used to fail validation for every suggestion
+// in the response, not just the offending one, triggering a lenient
+// generateText retry) — only the field's description changes with
+// `enabledModes`; filterPopupSuggestions drops anything that doesn't
+// actually belong once the reply is parsed.
 export function buildPopupSuggestionsSchema(
   enabledModes: LyricSuggestionMode[],
 ) {
-  const modes = enabledModes.length > 0 ? enabledModes : ALL_LYRIC_MODES;
-  const [first, ...rest] = modes as [
-    LyricSuggestionMode,
-    ...LyricSuggestionMode[],
-  ];
+  const modes = resolvedPopupModes(enabledModes);
   return z.object({
     suggestions: z.array(
       z.object({
-        mode: z.enum([first, ...rest]),
+        mode: z.string().describe(`One of: ${modes.join(", ")}`),
         text: z.string(),
       }),
     ),
   });
+}
+
+// R5 review (#78 acceptance criterion): the popup must never show an item
+// whose mode isn't enabled. Applied after parsing (both the standard and
+// decisions generation paths below) rather than relying on the now-lenient
+// schema to reject it, so one bad item just gets dropped instead of failing
+// the entire response. A plain intersection against `enabledModes` as
+// given — callers that want the "empty means no restriction" convenience
+// (resolvedPopupModes above) resolve it before calling this.
+export function filterPopupSuggestions<T extends { mode: string }>(
+  items: T[],
+  enabledModes: LyricSuggestionMode[],
+): (T & { mode: LyricSuggestionMode })[] {
+  const allowed = new Set<string>(enabledModes);
+  return items.filter((item): item is T & { mode: LyricSuggestionMode } =>
+    allowed.has(item.mode),
+  );
+}
+
+// What generatePopupSuggestions actually hands back — narrower than the raw
+// schema's `mode: string` because every caller below runs the result
+// through filterPopupSuggestions before returning.
+export interface ResolvedPopupSuggestions {
+  suggestions: (PopupSuggestions["suggestions"][number] & {
+    mode: LyricSuggestionMode;
+  })[];
 }
 
 async function generatePopupSuggestionsViaDecisions(
@@ -1484,7 +1535,7 @@ async function generatePopupSuggestionsViaDecisions(
   enabledModes: LyricSuggestionMode[] | undefined,
   signal: AbortSignal | undefined,
   trace: TraceContext,
-): Promise<PopupSuggestions> {
+): Promise<ResolvedPopupSuggestions> {
   try {
     const generatorCfg = buildGeneratorConfig(cfg);
     const t0 = Date.now();
@@ -1511,12 +1562,16 @@ async function generatePopupSuggestionsViaDecisions(
       durationMs: Date.now() - t0,
     });
 
+    const allowed = filterPopupSuggestions(
+      result.object.suggestions,
+      resolvedPopupModes(enabledModes ?? []),
+    );
     // Rank within the list — the popup shows every suggestion, best first.
     const { items: ranked } = await rankByDecisions(
       cfg,
       system,
       prompt,
-      result.object.suggestions,
+      allowed,
       signal,
     );
     trace.span.durationMs = Date.now() - t0;
@@ -1535,7 +1590,7 @@ export async function generatePopupSuggestions(
   enabledModes?: LyricSuggestionMode[],
   signal?: AbortSignal,
   options?: { trace?: TraceContext },
-): Promise<PopupSuggestions> {
+): Promise<ResolvedPopupSuggestions> {
   const trace = resolveTrace(options?.trace, { operation: "popup" });
   await annotateTrace(trace, {
     system,
@@ -1577,7 +1632,12 @@ export async function generatePopupSuggestions(
       text: JSON.stringify(result.object),
       durationMs: trace.span.durationMs,
     });
-    return result.object;
+    return {
+      suggestions: filterPopupSuggestions(
+        result.object.suggestions,
+        resolvedPopupModes(enabledModes ?? []),
+      ),
+    };
   } catch (err) {
     finalizeTraceError(trace, err);
     throw err;

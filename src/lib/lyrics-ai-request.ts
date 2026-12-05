@@ -9,7 +9,6 @@ import {
   generatePopupSuggestions,
   generateLyricsLineCandidates,
   nextWordOptionsSchema,
-  popupSuggestionsSchema,
   type LyricsLineCandidatesResult,
 } from "./ai";
 import { isLocalProvider } from "./lyrics-privacy";
@@ -199,6 +198,13 @@ type RequestOutcome<T> =
 
 const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 5000;
 const DEFAULT_OBJECT_TIMEOUT_MS = 8000;
+// R5 review nit: completion fires on every keystroke pause, so it can't
+// afford the full 8s before falling back to streaming — recorded eval
+// numbers for Haiku 5.5 were a 1.6s mean / 3.3s p95, so 5s comfortably
+// covers the typical case while still failing fast. next_line/alternative
+// are deliberate, one-off actions (finishing a line / selecting text), so
+// they keep the full 8s.
+export const COMPLETION_CANDIDATES_TIMEOUT_MS = 5000;
 
 // A cache hit never calls buildProvider (ai.ts), so it never gets the
 // provider/locality/requestModel fields that make NOT NULL columns in
@@ -352,7 +358,9 @@ async function requestCachedObject<T>(
 }
 
 export type NextWordOptionsResult = z.infer<typeof nextWordOptionsSchema>;
-export type PopupSuggestionsResult = z.infer<typeof popupSuggestionsSchema>;
+export type PopupSuggestionsResult = Awaited<
+  ReturnType<typeof generatePopupSuggestions>
+>;
 
 export function requestNextWordOptions(params: {
   aiConfig: AIConfig;
