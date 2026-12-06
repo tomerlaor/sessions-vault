@@ -567,11 +567,13 @@ async function rankByDecisions<T extends { text: string }>(
 // cap, not an open-ended completion.
 export const NEXT_WORD_MAX_OUTPUT_TOKENS = 120;
 
-// R5: completion/next_line/alternative now ask for up to 5 (typically 3)
-// short lines in one structured call instead of one streamed 80-token line.
-// 3x the old single-line cap, plus room for the schema's endWord/
-// intendedRhyme fields and the JSON envelope itself.
-export const LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS = 260;
+// R5: next_line/alternative now ask for up to 5 (typically 3) short lines
+// in one structured call instead of one streamed 80-token line. S1 (R5
+// review): 260 left Hebrew too close to the edge (recorded eval: mean 184.7
+// tokens, max 231 — 88.8% of that cap) — 400 keeps comfortable headroom;
+// billing is per used token, so the higher cap costs nothing when a reply
+// doesn't need it.
+export const LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS = 400;
 
 export const lyricsCandidateItemSchema = z.object({
   text: z.string(),
@@ -595,6 +597,53 @@ export const lyricsCandidatesSchema = z.object({
 });
 
 export type LyricsCandidatesObject = z.infer<typeof lyricsCandidatesSchema>;
+
+// S1 (R5 review): a truncated reply (the model hit maxOutputTokens mid-
+// array) fails generateObject's own JSON parse entirely, even though one or
+// more candidates in the array are already complete. Salvages those by
+// scanning the "candidates" array's raw text for balanced {...} items —
+// stopping at the array's own "]" or wherever the text simply ends — and
+// parsing each one independently, so a reply that completed 2 of 3
+// candidates before running out of room still yields 2 instead of nothing.
+// Passed as generateObjectLenient's `parseObject`, so it's only ever tried
+// after generateObject itself has already failed — a normal, complete
+// reply never reaches this.
+export function parseTruncatedLyricsCandidates(
+  text: string,
+): LyricsCandidatesObject | null {
+  const candidatesKeyIdx = text.indexOf('"candidates"');
+  if (candidatesKeyIdx === -1) return null;
+  const arrayStart = text.indexOf("[", candidatesKeyIdx);
+  if (arrayStart === -1) return null;
+
+  const items: z.infer<typeof lyricsCandidateItemSchema>[] = [];
+  let depth = 0;
+  let itemStart = -1;
+  for (let i = arrayStart + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{") {
+      if (depth === 0) itemStart = i;
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0 && itemStart !== -1) {
+        try {
+          const parsed = lyricsCandidateItemSchema.safeParse(
+            JSON.parse(text.slice(itemStart, i + 1)),
+          );
+          if (parsed.success) items.push(parsed.data);
+        } catch {
+          // A malformed (not just truncated) item — stop rather than guess
+          // past it; whatever already parsed still counts.
+        }
+        itemStart = -1;
+      }
+    } else if (ch === "]" && depth === 0) {
+      break;
+    }
+  }
+  return items.length > 0 ? { candidates: items } : null;
+}
 
 // A generous local cap, well above what's ever asked for (3) or shown
 // (rankLineCandidates keeps at most 3) — just a backstop against an
@@ -1223,7 +1272,17 @@ export async function generateLyricsLineCandidates(
   prompt: string,
   signal?: AbortSignal,
   onMetrics?: (metrics: LyricsCallMetrics) => void,
-  options?: { trace?: TraceContext },
+  options?: {
+    trace?: TraceContext;
+    // M2 (R5 review): the plain (non-JSON) single-line prompt pair for the
+    // decisions "generate, then decide" path's generator, which is a plain
+    // generateText call (generateOneLyricCandidate, below) — it must never
+    // see `system`/`prompt`'s "return JSON in the candidates array..."
+    // instruction, or the reply sanitizes to "{" or a truncated JSON
+    // fragment. Falls back to `system`/`prompt` when omitted so a caller
+    // that only cares about the standard path can skip it.
+    singleLine?: { system: string; prompt: string };
+  },
 ): Promise<LyricsLineCandidatesResult> {
   const trace = resolveTrace(options?.trace, { operation: "line_candidates" });
   await annotateTrace(trace, {
@@ -1238,10 +1297,11 @@ export async function generateLyricsLineCandidates(
 
   if (cfg.provider === "openrouter" && (await isLyricsModelDecisions(cfg))) {
     try {
+      const singleLine = options?.singleLine ?? { system, prompt };
       return await generateLyricsLineCandidatesViaDecisions(
         cfg,
-        system,
-        prompt,
+        singleLine.system,
+        singleLine.prompt,
         signal,
         onMetrics,
         trace,
@@ -1263,6 +1323,7 @@ export async function generateLyricsLineCandidates(
       maxOutputTokens: LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS,
       maxRetries: 0,
       signal,
+      parseObject: parseTruncatedLyricsCandidates,
     });
     const durationMs = Date.now() - t0;
     trace.span.durationMs = durationMs;

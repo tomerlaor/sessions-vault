@@ -61,6 +61,7 @@ import {
   lyricsCandidatesSchema,
   buildPopupSuggestionsSchema,
   filterPopupSuggestions,
+  parseTruncatedLyricsCandidates,
 } from "../src/lib/ai";
 import { traced, MemoryTraceStore } from "../src/lib/ai-trace";
 import type { AIConfig } from "../src/types";
@@ -71,6 +72,44 @@ const cfg: AIConfig = {
   baseUrl: "",
   model: "gpt-4.1-mini",
 };
+
+// S1 (R5 review): raised from 260 so Hebrew (recorded eval mean 184.7,
+// max 231 tokens — 88.8% of the old cap) has comfortable headroom.
+describe("LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS", () => {
+  it("is at least 400", () => {
+    expect(LYRICS_CANDIDATES_MAX_OUTPUT_TOKENS).toBeGreaterThanOrEqual(400);
+  });
+});
+
+describe("parseTruncatedLyricsCandidates", () => {
+  it("salvages the complete candidates from a truncated reply, dropping the cut one", () => {
+    const text =
+      '{"candidates":[{"text":"a quiet kind of leaving"},{"text":"a sudden kind of leaving"},{"text":"a slow and car';
+    const result = parseTruncatedLyricsCandidates(text);
+    expect(result?.candidates.map((c) => c.text)).toEqual([
+      "a quiet kind of leaving",
+      "a sudden kind of leaving",
+    ]);
+  });
+
+  it("returns null for garbage with no candidates array", () => {
+    expect(
+      parseTruncatedLyricsCandidates("not json at all, just a sentence."),
+    ).toBeNull();
+  });
+
+  it("parses every candidate from a complete, unbroken reply", () => {
+    const text = '{"candidates":[{"text":"a"},{"text":"b"},{"text":"c"}]}';
+    const result = parseTruncatedLyricsCandidates(text);
+    expect(result?.candidates.map((c) => c.text)).toEqual(["a", "b", "c"]);
+  });
+
+  it("returns null when the array has no complete items at all", () => {
+    expect(
+      parseTruncatedLyricsCandidates('{"candidates":[{"text":"cu'),
+    ).toBeNull();
+  });
+});
 
 describe("lyricsCandidatesSchema", () => {
   it("accepts any number of candidates at or above 1, including 6+", () => {
@@ -254,6 +293,57 @@ describe("lyrics AI call sites in ai.ts", () => {
     const result = await generateLyricsLineCandidates(cfg, "sys", "prompt");
     expect(result.candidates).toHaveLength(LYRICS_CANDIDATE_CAP);
     expect(result.candidates[0].text).toBe("line 0");
+  });
+
+  // S1 (R5 review): a truncated reply (model hit maxOutputTokens mid-array)
+  // fails generateObject's own parse — generateObjectLenient's `parseObject`
+  // salvage (parseTruncatedLyricsCandidates) should keep whatever candidates
+  // already completed before the cutoff.
+  it("generateLyricsLineCandidates (standard path): salvages complete candidates from a truncated reply (S1)", async () => {
+    const err = new Error("could not parse the response") as Error & {
+      text?: string;
+    };
+    err.text =
+      '{"candidates":[{"text":"a quiet kind of leaving"},{"text":"a sudden kind of leaving"},{"text":"a slow and car';
+    generateObjectMock.mockRejectedValueOnce(err);
+
+    const result = await generateLyricsLineCandidates(cfg, "sys", "prompt");
+    expect(result.candidates.map((c) => c.text)).toEqual([
+      "a quiet kind of leaving",
+      "a sudden kind of leaving",
+    ]);
+    // The lenient generateText retry is never reached — the salvage already
+    // produced a usable object from the thrown error's raw text.
+    expect(generateTextMock).not.toHaveBeenCalled();
+  });
+
+  it("generateLyricsLineCandidates (standard path): non-JSON garbage still fails normally (S1)", async () => {
+    const err = new Error("could not parse the response") as Error & {
+      text?: string;
+    };
+    err.text = "not json at all, just a stray sentence.";
+    generateObjectMock.mockRejectedValueOnce(err);
+    generateTextMock.mockResolvedValueOnce(mockTextResult("still not json"));
+
+    await expect(
+      generateLyricsLineCandidates(cfg, "sys", "prompt"),
+    ).rejects.toThrow();
+  });
+
+  // M2 (R5 review): the standard (non-decisions) path's generateObject call
+  // DOES carry the structured "candidates"/"endWord" instruction.
+  it("generateLyricsLineCandidates (standard path): the structured system carries the candidates instruction", async () => {
+    generateObjectMock.mockResolvedValueOnce({
+      object: { candidates: [{ text: "a line" }] },
+      usage: {},
+      finishReason: "stop",
+      response: { modelId: "mock" },
+    });
+    const system =
+      'Return exactly 3 meaningfully different candidates in the "candidates" array. For each, give its last word as "endWord".';
+    await generateLyricsLineCandidates(cfg, system, "prompt");
+    expect(generateObjectMock.mock.calls[0][0].system).toContain("candidates");
+    expect(generateObjectMock.mock.calls[0][0].system).toContain("endWord");
   });
 
   it("generateNextWordOptions reports usage and timing via the optional onMetrics callback", async () => {
@@ -739,6 +829,47 @@ describe("OpenRouter decisions pipeline (generate, then decide)", () => {
       "cand B",
       "cand C",
     ]);
+  });
+
+  // M2 (R5 review): the decisions path's generator is a plain generateText
+  // call — it must never see the structured system/prompt's "return JSON
+  // in the candidates array..." instruction, which `options.singleLine`
+  // exists to keep separate. Without this fix every generateText call's
+  // system below would be the (JSON-asking) `system` argument itself.
+  it("generateLyricsLineCandidates (M2): the decisions generator sees the plain singleLine prompt, never the structured one", async () => {
+    generateTextMock
+      .mockResolvedValueOnce(mockTextResult("cand A"))
+      .mockResolvedValueOnce(mockTextResult("cand B"))
+      .mockResolvedValueOnce(mockTextResult("cand C"));
+    stubDecisionsFetch({
+      type: "choice",
+      choice: "c0",
+      probabilities: { c0: 1 },
+    });
+
+    const structuredSystem =
+      'Return exactly 3 meaningfully different candidates in the "candidates" array. For each, give its last word as "endWord".';
+    await generateLyricsLineCandidates(
+      orCfg,
+      structuredSystem,
+      "structured prompt",
+      undefined,
+      undefined,
+      {
+        singleLine: {
+          system: "Plain single-line system, no JSON instruction.",
+          prompt: "plain prompt",
+        },
+      },
+    );
+
+    expect(generateTextMock).toHaveBeenCalledTimes(3);
+    for (const call of generateTextMock.mock.calls) {
+      const sys = call[0].system as string;
+      expect(sys).not.toContain("candidates");
+      expect(sys).not.toContain("endWord");
+      expect(call[0].prompt).toBe("plain prompt");
+    }
   });
 
   it("generatePopupSuggestions: ranks suggestions within the list", async () => {
