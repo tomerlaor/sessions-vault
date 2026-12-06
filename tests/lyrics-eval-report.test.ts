@@ -61,6 +61,7 @@ function trial(
 function runWith(
   trials: TrialOutcome[],
   mode: EvalRunResult["cases"][number]["mode"] = "next_line",
+  opts: { candidatesMode?: boolean } = {},
 ): EvalRunResult {
   return {
     meta: {
@@ -70,6 +71,7 @@ function runWith(
       generatedAt: "2026-11-13T00:00:00.000Z",
       fixtureCount: 1,
       generatorModel: "anthropic/claude-haiku-4.5",
+      candidatesMode: opts.candidatesMode,
     },
     cases: [
       {
@@ -157,6 +159,30 @@ describe("picker accuracy", () => {
     expect(md).toContain(
       "Picker accuracy (pick is a best-scoring candidate): 50.0%",
     );
+  });
+
+  // S3 (R5 review): under --line-candidates the pick always comes from
+  // rankLineCandidates' LOCAL ranker, never the decisions model's own "jev"
+  // pick (that's only the generator-stage winner the local ranker re-ranks
+  // on top of) — the section must be labeled honestly.
+  it("labels the pick 'local ranker' (not 'jev pick') when the run is --line-candidates", () => {
+    const run = runWith(
+      [
+        trial(
+          [
+            candidate("fails rhyme", 0, ["rhyme"], false),
+            candidate("clean pick", 1, [], true),
+          ],
+          1,
+        ),
+      ],
+      "next_line",
+      { candidatesMode: true },
+    );
+
+    const md = buildMarkdownReport(run);
+    expect(md).toContain("| local ranker | 100.0% |");
+    expect(md).not.toContain("| jev pick |");
   });
 
   it("counts a tied best as accurate and treats picking index 0 as equals-first", () => {
