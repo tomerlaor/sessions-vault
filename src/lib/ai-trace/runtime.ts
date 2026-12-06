@@ -76,9 +76,20 @@ export async function getActiveTraceStore(): Promise<{
 // right before writing, since a decision can land long after the request
 // that displayed the suggestion. Never throws — a tracing failure must
 // never surface in the lyrics overlay's UI.
-export async function recordAiOutcome(outcome: OutcomeRecord): Promise<void> {
+//
+// `captured` is the (generation-bound) store handle the overlay got when the
+// suggestion's REQUEST started. When given, ONLY that handle is used: if the
+// user cleared or disabled the log between display and decision, the handle
+// is stale and the write is dropped, instead of re-fetching whatever store
+// is active now and inserting an outcome row for a span that was deleted
+// (Engineer review of #140). Without it (no span was tracked), fall back to
+// the currently active store.
+export async function recordAiOutcome(
+  outcome: OutcomeRecord,
+  captured?: TraceStore,
+): Promise<void> {
   try {
-    const { store } = await getActiveTraceStore();
+    const store = captured ?? (await getActiveTraceStore()).store;
     if (!store?.writeOutcome) return;
     if (store.isActive && !store.isActive()) return;
     await store.writeOutcome(outcome);

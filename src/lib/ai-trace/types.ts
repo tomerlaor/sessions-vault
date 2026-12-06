@@ -116,18 +116,41 @@ export interface TraceStore {
   isActive?(): boolean;
 }
 
-// T3 (#91): accept/reject/dismiss/supersede/expire for a displayed
-// suggestion candidate. "superseded" and "expired" are always bulk
-// resolutions (see SuggestionOutcomeTracker in ./outcomes), never a
-// caller's direct single-suggestion decision.
+// T3 (#91): what happened to a displayed suggestion candidate.
+//   accepted   - the user took it (Tab / click).
+//   dismissed  - the user moved on without choosing (Esc or any other
+//                non-Tab keystroke). The SAME gesture gets the SAME label in
+//                both feedback modes.
+//   rejected   - the user explicitly picked a rejection tag; only ever set
+//                by upgrading a "dismissed" row via the tag chip.
+//   not_chosen - a sibling candidate in the same set when one was accepted
+//                or dismissed. Not a user decision about this candidate.
+//   superseded - replaced by a newer batch (or cleared by the UI) before any
+//                decision.
+//   expired    - still undecided when the overlay unmounted.
+// "not_chosen", "superseded" and "expired" are bulk resolutions (see
+// SuggestionOutcomeTracker in ./outcomes), never a caller's direct decision,
+// and carry no latency: nothing the user did produced them.
 export type OutcomeKind =
-  "accepted" | "rejected" | "dismissed" | "superseded" | "expired";
+  | "accepted"
+  | "rejected"
+  | "dismissed"
+  | "not_chosen"
+  | "superseded"
+  | "expired";
+
+// Where the candidate was shown.
+export type OutcomeSurface = "ghost" | "popup" | "next_word";
+export type OutcomeCandidateKind = "rhyme" | "natural";
+export type OutcomeFeedbackMode = "minimal" | "tagged";
 
 // Mirrors `ai_outcomes` from the tracing plan, camelCase. suggestionId is
 // `${spanId}:${candidateIndex}` — the primary key, upserted so a later tag
 // update lands on the same row. Metadata only: no suggestion or lyric text
 // belongs here, ever. `tag` is whatever fixed, short identifier the
 // feature already uses (e.g. LyricRejectionTag) — never free text.
+// candidateIndex is the post-sanitization DISPLAY order (what the user could
+// cycle through), not the raw model order.
 export interface OutcomeRecord {
   suggestionId: string;
   spanId: string;
@@ -135,7 +158,14 @@ export interface OutcomeRecord {
   outcome: OutcomeKind;
   tag: string | null;
   decidedAt: number; // epoch ms
-  latencyToDecisionMs: number;
+  // Time from when the candidate set was shown to the user's decision. null
+  // for not_chosen / superseded / expired, which are not user decisions.
+  latencyToDecisionMs: number | null;
+  // Context captured when the candidate was shown (T3 review, #140 M3).
+  feedbackMode: OutcomeFeedbackMode | null;
+  surface: OutcomeSurface | null;
+  trigger: string | null;
+  candidateKind: OutcomeCandidateKind | null;
 }
 
 // Threaded explicitly through call sites (no AsyncLocalStorage in the

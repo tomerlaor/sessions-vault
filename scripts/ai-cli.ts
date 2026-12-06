@@ -96,6 +96,15 @@ lyrics / lyrics-popup options
 eval options
   --n <count>              trials per fixture, default 3
   --rubric                 also write a blind CSV for human scoring
+  --line-candidates        R5: completion/next_line/alternative use the new
+                           one-shot multi-candidate path (generateLyricsLineCandidates,
+                           then sanitize/validate/rank locally) instead of the
+                           legacy single-line stream. Scores the TOP-RANKED
+                           candidate (same thing the app would show first).
+                           Same effect as env LYRICS_EVAL_LINE_CANDIDATES=1.
+                           next_word is unaffected either way. Omit to run the
+                           legacy path — run the suite once with and once
+                           without this flag to compare before/after.
   Runs every fixture in tests/fixtures/lyrics-eval/ through the production
   prompt builders and model calls. Writes eval-results/<date>-<model>.json
   and .md (gitignored — never commit results, only fixtures/code).
@@ -130,6 +139,7 @@ const { values, positionals } = parseArgs({
     key: { type: "string" },
     n: { type: "string", default: "3" },
     rubric: { type: "boolean", default: false },
+    "line-candidates": { type: "boolean", default: false },
     generator: { type: "string", default: "anthropic/claude-haiku-4.5" },
     candidates: { type: "string", default: "4" },
     decisions: { type: "string", default: "auto" },
@@ -313,12 +323,17 @@ async function main() {
       break;
     }
     case "lyrics-popup": {
+      const enabledModes: LyricSuggestionMode[] = [
+        "completion",
+        "alternative",
+        "next_line",
+      ];
       const { system, prompt } = buildLyricsPopupPrompt({
         ...lyricsInput(),
-        enabledModes: ["completion", "alternative", "next_line"],
+        enabledModes,
       });
       const result = await timed("lyrics-popup", () =>
-        generatePopupSuggestions(cfg, system, prompt),
+        generatePopupSuggestions(cfg, system, prompt, enabledModes),
       );
       console.log(JSON.stringify(result, null, 2));
       break;
@@ -327,28 +342,44 @@ async function main() {
       if (!cfg.model) fail("eval requires --model <id>");
       const n = Number(values.n);
       if (!Number.isInteger(n) || n < 1) fail("--n must be a positive integer");
+      // R5: --line-candidates (or LYRICS_EVAL_LINE_CANDIDATES=1) switches
+      // completion/next_line/alternative to the new one-shot multi-candidate
+      // path (sanitized/validated/ranked locally) instead of the legacy
+      // single-line stream, so the same fixture suite can be run before and
+      // after on one commit — see docs/ai-eval.md.
+      const useLineCandidates =
+        values["line-candidates"] ||
+        process.env.LYRICS_EVAL_LINE_CANDIDATES === "1";
 
       const decisions = await isLyricsModelDecisions(cfg);
       const fixtures = loadFixtures();
       const summary = summarizeFixtures(fixtures);
       console.error(
-        `fixtures=${summary.total} (en=${summary.byLang.en} he=${summary.byLang.he}) model=${cfg.model}${decisions ? ` (decisions, generator=${cfg.lyricsGeneratorModel})` : ""} n=${n}`,
+        `fixtures=${summary.total} (en=${summary.byLang.en} he=${summary.byLang.he}) model=${cfg.model}${decisions ? ` (decisions, generator=${cfg.lyricsGeneratorModel})` : ""} n=${n}${useLineCandidates ? " (line-candidates)" : ""}`,
       );
 
       const run = await timed("eval", () =>
-        runEval(cfg, fixtures, n, ({ caseId, done, total }) => {
-          console.error(`[eval] ${done}/${total} ${caseId}`);
-        }),
+        runEval(
+          cfg,
+          fixtures,
+          n,
+          ({ caseId, done, total }) => {
+            console.error(`[eval] ${done}/${total} ${caseId}`);
+          },
+          { candidates: useLineCandidates },
+        ),
       );
 
       mkdirSync("eval-results", { recursive: true });
       const date = new Date().toISOString().slice(0, 10);
       // The ranker is always first in the slug so results for the same
       // decisions model sort together regardless of which generator ran.
+      // --line-candidates gets its own suffix so a before/after pair never
+      // overwrites each other's files.
       const slug =
-        decisions && cfg.lyricsGeneratorModel
+        (decisions && cfg.lyricsGeneratorModel
           ? `${slugify(cfg.model)}+${slugify(cfg.lyricsGeneratorModel)}`
-          : slugify(cfg.model);
+          : slugify(cfg.model)) + (useLineCandidates ? "-line-candidates" : "");
       const base = join("eval-results", `${date}-${slug}`);
 
       writeFileSync(`${base}.json`, JSON.stringify(run, null, 2));

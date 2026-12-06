@@ -13,6 +13,8 @@ describe("suggestionId", () => {
   });
 });
 
+const TAGGED = { feedbackMode: "tagged" } as const;
+
 describe("SuggestionOutcomeTracker", () => {
   it("shown -> accepted, with latency computed from an injected clock", () => {
     let now = 1000;
@@ -29,6 +31,10 @@ describe("SuggestionOutcomeTracker", () => {
       tag: null,
       decidedAt: 1500,
       latencyToDecisionMs: 500,
+      feedbackMode: null,
+      surface: null,
+      trigger: null,
+      candidateKind: null,
     });
   });
 
@@ -40,15 +46,31 @@ describe("SuggestionOutcomeTracker", () => {
     expect(record?.latencyToDecisionMs).toBe(250);
   });
 
-  it("shown -> rejected, then a tag update modifies the same row without disturbing decidedAt/latency", () => {
+  it("carries the show-time context (surface, trigger, feedback mode, candidate kind) onto every record", () => {
+    const tracker = new SuggestionOutcomeTracker(() => 0);
+    const id = tracker.show("span-1", 1, 0, {
+      surface: "next_word",
+      candidateKind: "rhyme",
+      feedbackMode: "tagged",
+      trigger: "debounce",
+    });
+    expect(tracker.decide(id, "accepted", 5)).toMatchObject({
+      surface: "next_word",
+      candidateKind: "rhyme",
+      feedbackMode: "tagged",
+      trigger: "debounce",
+    });
+  });
+
+  it("shown -> dismissed, then a tag (tagged mode) upgrades the SAME row to rejected without disturbing decidedAt/latency", () => {
     let now = 0;
     const tracker = new SuggestionOutcomeTracker(() => now);
-    const id = tracker.show("span-1", 0);
+    const id = tracker.show("span-1", 0, now, TAGGED);
     now = 200;
-    const rejected = tracker.decide(id, "rejected");
-    expect(rejected?.outcome).toBe("rejected");
-    expect(rejected?.tag).toBeNull();
-    expect(rejected?.decidedAt).toBe(200);
+    const dismissed = tracker.decide(id, "dismissed");
+    expect(dismissed?.outcome).toBe("dismissed");
+    expect(dismissed?.tag).toBeNull();
+    expect(dismissed?.decidedAt).toBe(200);
 
     now = 9999; // a tag update arriving much later must not shift latency
     const tagged = tracker.updateTag(id, "too_cheesy");
@@ -61,6 +83,10 @@ describe("SuggestionOutcomeTracker", () => {
       tag: "too_cheesy",
       decidedAt: 200,
       latencyToDecisionMs: 200,
+      feedbackMode: "tagged",
+      surface: null,
+      trigger: null,
+      candidateKind: null,
     });
   });
 
@@ -78,23 +104,25 @@ describe("SuggestionOutcomeTracker", () => {
     ).toBeNull();
   });
 
-  it("updateTag is a no-op on anything other than an already-rejected row", () => {
+  it("updateTag is a no-op unless the row is a tag-eligible dismissal (or already rejected)", () => {
     const tracker = new SuggestionOutcomeTracker();
 
     // Never shown at all.
     expect(tracker.updateTag(suggestionId("span-x", 0), "other")).toBeNull();
 
     // Shown but undecided.
-    const openId = tracker.show("span-1", 0, 0);
+    const openId = tracker.show("span-1", 0, 0, TAGGED);
     expect(tracker.updateTag(openId, "other")).toBeNull();
 
     // Decided, but as "accepted" — not a rejection.
-    const acceptedId = tracker.show("span-2", 0, 0);
+    const acceptedId = tracker.show("span-2", 0, 0, TAGGED);
     tracker.decide(acceptedId, "accepted", 10);
     expect(tracker.updateTag(acceptedId, "other")).toBeNull();
 
-    // Decided as "dismissed" (minimal feedback mode) — no reason to attach.
-    const dismissedId = tracker.show("span-3", 0, 0);
+    // Dismissed in minimal mode — no tag chip exists, so never promoted.
+    const dismissedId = tracker.show("span-3", 0, 0, {
+      feedbackMode: "minimal",
+    });
     tracker.decide(dismissedId, "dismissed", 10);
     expect(tracker.updateTag(dismissedId, "other")).toBeNull();
   });
@@ -103,17 +131,17 @@ describe("SuggestionOutcomeTracker", () => {
     const tracker = new SuggestionOutcomeTracker();
     const id = tracker.show("span-1", 0, 0);
     const first = tracker.decide(id, "accepted", 100);
-    const second = tracker.decide(id, "rejected", 200);
+    const second = tracker.decide(id, "dismissed", 200);
 
     expect(first?.outcome).toBe("accepted");
     expect(second).toBeNull();
 
-    // The tag-update exception only fires for an already-"rejected" row —
-    // it must not resurrect/re-decide this already-"accepted" one.
+    // The tag-update exception only fires for a tag-eligible dismissal — it
+    // must not resurrect/re-decide this already-"accepted" one.
     expect(tracker.updateTag(id, "other")).toBeNull();
   });
 
-  it("superseded: a new batch of candidates resolves every still-open suggestion from the previous batch", () => {
+  it("superseded (and not_chosen / expired) are not user decisions, so they carry no latency", () => {
     let now = 0;
     const tracker = new SuggestionOutcomeTracker(() => now);
     const first = tracker.show("span-1", 0);
@@ -127,7 +155,7 @@ describe("SuggestionOutcomeTracker", () => {
     expect(byId.get(first)).toMatchObject({
       outcome: "superseded",
       decidedAt: 400,
-      latencyToDecisionMs: 400,
+      latencyToDecisionMs: null,
     });
     expect(byId.get(second)).toMatchObject({
       outcome: "superseded",
@@ -171,7 +199,11 @@ describe("SuggestionOutcomeTracker", () => {
         outcome: "expired",
         tag: null,
         decidedAt: 5000,
-        latencyToDecisionMs: 5000,
+        latencyToDecisionMs: null,
+        feedbackMode: null,
+        surface: null,
+        trigger: null,
+        candidateKind: null,
       },
     ]);
     // Resolved — the open set is now empty, a later expireOpen() finds nothing.
@@ -191,14 +223,11 @@ describe("SuggestionOutcomeTracker", () => {
     expect(superseded.map((r) => r.candidateIndex).sort()).toEqual([0, 2]);
   });
 
-  it("accepting one popup item supersedes the other items in that set right away", () => {
+  it("accepting one candidate closes the other candidates of that set as not_chosen (no latency)", () => {
     const tracker = new SuggestionOutcomeTracker();
     const ids = [0, 1, 2].map((i) => tracker.show("span-1", i, 0));
 
-    const { accepted, superseded } = tracker.acceptAndSupersedeSiblings(
-      ids[1],
-      15,
-    );
+    const { accepted, notChosen } = tracker.acceptAndCloseSiblings(ids[1], 15);
 
     expect(accepted).toMatchObject({
       suggestionId: "span-1:1",
@@ -207,30 +236,44 @@ describe("SuggestionOutcomeTracker", () => {
       decidedAt: 15,
       latencyToDecisionMs: 15,
     });
-    expect(superseded).toHaveLength(2);
-    expect(superseded.map((r) => r.candidateIndex).sort()).toEqual([0, 2]);
-    expect(superseded.every((r) => r.outcome === "superseded")).toBe(true);
-    expect(superseded.every((r) => r.latencyToDecisionMs === 15)).toBe(true);
+    expect(notChosen).toHaveLength(2);
+    expect(notChosen.map((r) => r.candidateIndex).sort()).toEqual([0, 2]);
+    expect(notChosen.every((r) => r.outcome === "not_chosen")).toBe(true);
+    expect(notChosen.every((r) => r.latencyToDecisionMs === null)).toBe(true);
     // The set is fully resolved — nothing left to expire or re-accept.
     expect(tracker.supersedeOpen()).toEqual([]);
     expect(tracker.decide(ids[0], "accepted")).toBeNull();
   });
 
-  it("acceptAndSupersedeSiblings does not supersede unrelated open items when the id was never shown", () => {
+  it("closing siblings is limited to the SAME span: another span's open candidates are left alone", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    const a0 = tracker.show("span-a", 0, 0);
+    const a1 = tracker.show("span-a", 1, 0);
+    const b0 = tracker.show("span-b", 0, 0);
+
+    const { accepted, notChosen } = tracker.acceptAndCloseSiblings(a0, 10);
+
+    expect(accepted?.outcome).toBe("accepted");
+    expect(notChosen.map((r) => r.suggestionId)).toEqual([a1]);
+    // span-b is still open, so a later expire still resolves it.
+    expect(tracker.expireOpen(20).map((r) => r.suggestionId)).toEqual([b0]);
+  });
+
+  it("acceptAndCloseSiblings does not touch unrelated open items when the id was never shown", () => {
     const tracker = new SuggestionOutcomeTracker();
     const other = tracker.show("span-other", 0, 0);
-    expect(tracker.acceptAndSupersedeSiblings("span-1:1", 10)).toEqual({
+    expect(tracker.acceptAndCloseSiblings("span-1:1", 10)).toEqual({
       accepted: null,
-      superseded: [],
+      notChosen: [],
     });
     expect(tracker.decide(other, "dismissed")?.outcome).toBe("dismissed");
   });
 
-  it("rejecting or dismissing one popup item supersedes the other items in that set right away", () => {
+  it("dismissing one candidate closes its siblings as not_chosen right away", () => {
     const tracker = new SuggestionOutcomeTracker();
     const ids = [0, 1, 2].map((i) => tracker.show("span-1", i, 0));
 
-    const { decided, superseded } = tracker.decideAndSupersedeSiblings(
+    const { decided, notChosen } = tracker.decideAndCloseSiblings(
       ids[0],
       "dismissed",
       40,
@@ -241,9 +284,17 @@ describe("SuggestionOutcomeTracker", () => {
       outcome: "dismissed",
       latencyToDecisionMs: 40,
     });
-    expect(superseded.map((r) => r.candidateIndex).sort()).toEqual([1, 2]);
-    expect(superseded.every((r) => r.outcome === "superseded")).toBe(true);
+    expect(notChosen.map((r) => r.candidateIndex).sort()).toEqual([1, 2]);
+    expect(notChosen.every((r) => r.outcome === "not_chosen")).toBe(true);
     expect(tracker.expireOpen()).toEqual([]);
+  });
+
+  it("supersedeOpen can be limited to one span", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    tracker.show("span-a", 0, 0);
+    const b = tracker.show("span-b", 0, 0);
+    expect(tracker.supersedeOpen(5, "span-a")).toHaveLength(1);
+    expect(tracker.expireOpen(6).map((r) => r.suggestionId)).toEqual([b]);
   });
 
   it("show() does not re-add a decided id to the open set, so a later expire cannot overwrite 'accepted'", () => {
@@ -258,6 +309,19 @@ describe("SuggestionOutcomeTracker", () => {
     expect(tracker.decide(id, "dismissed")).toBeNull();
   });
 
+  it("resolveOpen never overwrites a decided entry, even if one is somehow still in the open set", () => {
+    const tracker = new SuggestionOutcomeTracker();
+    const id = tracker.show("span-1", 0, 0, TAGGED);
+    // A tag-eligible dismissal stays in `entries` for the chip.
+    expect(tracker.decide(id, "dismissed", 10)?.outcome).toBe("dismissed");
+    // Re-showing it must not put it back in the open set...
+    tracker.show("span-1", 0, 20, TAGGED);
+    // ...so neither bulk resolution can overwrite the first decision.
+    expect(tracker.supersedeOpen(30)).toEqual([]);
+    expect(tracker.expireOpen(40)).toEqual([]);
+    expect(tracker.updateTag(id, "other")?.outcome).toBe("rejected");
+  });
+
   it("re-showing the same spanId+index (e.g. the ghost-text slot and its matching popup row) keeps the original displayedAt", () => {
     let now = 0;
     const tracker = new SuggestionOutcomeTracker(() => now);
@@ -270,7 +334,7 @@ describe("SuggestionOutcomeTracker", () => {
     expect(record?.latencyToDecisionMs).toBe(1000);
   });
 
-  it("every record shape (accepted/rejected/dismissed/superseded/expired) contains only the fixed ai_outcomes metadata fields — the tracker's API has no way to pass suggestion/lyric text in the first place", () => {
+  it("every record shape (accepted/rejected/dismissed/not_chosen/superseded/expired) contains only the fixed ai_outcomes metadata fields — the tracker's API has no way to pass suggestion/lyric text in the first place", () => {
     const ALLOWED_FIELDS = [
       "suggestionId",
       "spanId",
@@ -279,6 +343,10 @@ describe("SuggestionOutcomeTracker", () => {
       "tag",
       "decidedAt",
       "latencyToDecisionMs",
+      "feedbackMode",
+      "surface",
+      "trigger",
+      "candidateKind",
     ].sort();
 
     const tracker = new SuggestionOutcomeTracker();
@@ -287,12 +355,13 @@ describe("SuggestionOutcomeTracker", () => {
       "accepted",
       1,
     );
-    const rejected = tracker.decide(
-      tracker.show("span-2", 0, 0),
-      "rejected",
-      1,
-    );
-    tracker.updateTag(suggestionId("span-2", 0), "too_cheesy");
+    tracker.decide(tracker.show("span-2", 0, 0, TAGGED), "dismissed", 1);
+    const rejected = tracker.updateTag(suggestionId("span-2", 0), "too_cheesy");
+    tracker.show("span-6", 0, 0);
+    tracker.show("span-6", 1, 0);
+    const {
+      notChosen: [notChosen],
+    } = tracker.acceptAndCloseSiblings(suggestionId("span-6", 0), 1);
     const dismissed = tracker.decide(
       tracker.show("span-3", 0, 0),
       "dismissed",
@@ -303,22 +372,34 @@ describe("SuggestionOutcomeTracker", () => {
     tracker.show("span-5", 0, 0);
     const [expired] = tracker.expireOpen(1);
 
-    for (const record of [accepted, rejected, dismissed, superseded, expired]) {
+    for (const record of [
+      accepted,
+      rejected,
+      dismissed,
+      notChosen,
+      superseded,
+      expired,
+    ]) {
       expect(Object.keys(record!).sort()).toEqual(ALLOWED_FIELDS);
     }
   });
 
-  it("both feedback modes: 'rejected' (tagged) and 'dismissed' (minimal) are both fully supported, independent kinds", () => {
+  it("the same gesture is 'dismissed' in both feedback modes; only an explicit tag makes it 'rejected'", () => {
     const tracker = new SuggestionOutcomeTracker();
 
-    const taggedId = tracker.show("span-tagged", 0, 0);
-    const taggedRecord = tracker.decide(taggedId, "rejected", 100);
-    expect(taggedRecord?.outcome).toBe("rejected");
-    expect(tracker.updateTag(taggedId, "wrong_vibe")?.tag).toBe("wrong_vibe");
+    const taggedId = tracker.show("span-tagged", 0, 0, TAGGED);
+    expect(tracker.decide(taggedId, "dismissed", 100)?.outcome).toBe(
+      "dismissed",
+    );
+    const upgraded = tracker.updateTag(taggedId, "wrong_vibe");
+    expect(upgraded).toMatchObject({ outcome: "rejected", tag: "wrong_vibe" });
 
-    const minimalId = tracker.show("span-minimal", 0, 0);
-    const minimalRecord = tracker.decide(minimalId, "dismissed", 100);
-    expect(minimalRecord?.outcome).toBe("dismissed");
+    const minimalId = tracker.show("span-minimal", 0, 0, {
+      feedbackMode: "minimal",
+    });
+    expect(tracker.decide(minimalId, "dismissed", 100)?.outcome).toBe(
+      "dismissed",
+    );
     // Minimal mode has no tag chip — updateTag must not silently promote it.
     expect(tracker.updateTag(minimalId, "wrong_vibe")).toBeNull();
   });
@@ -339,10 +420,10 @@ describe("SuggestionOutcomeTracker", () => {
 
   it("a second reject within the tag-chip window releases the first chip's tracker entry", () => {
     const tracker = new SuggestionOutcomeTracker();
-    const first = tracker.show("span-a", 0, 0);
-    tracker.decide(first, "rejected", 10);
-    const second = tracker.show("span-b", 0, 0);
-    tracker.decide(second, "rejected", 20);
+    const first = tracker.show("span-a", 0, 0, TAGGED);
+    tracker.decide(first, "dismissed", 10);
+    const second = tracker.show("span-b", 0, 0, TAGGED);
+    tracker.decide(second, "dismissed", 20);
 
     // Starting a new chip must drop the first entry so it is not orphaned.
     expect(beginPendingOutcome(tracker, first, second)).toBe(second);
@@ -352,8 +433,8 @@ describe("SuggestionOutcomeTracker", () => {
 
   it("a tag-chip click applies the tag and then releases the entry", () => {
     const tracker = new SuggestionOutcomeTracker();
-    const id = tracker.show("span-1", 0, 0);
-    tracker.decide(id, "rejected", 10);
+    const id = tracker.show("span-1", 0, 0, TAGGED);
+    tracker.decide(id, "dismissed", 10);
 
     const record = applyTagAndRelease(tracker, id, "too_cheesy");
     expect(record?.tag).toBe("too_cheesy");

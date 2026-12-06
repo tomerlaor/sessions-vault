@@ -40,7 +40,7 @@ import {
   recordAiOutcome,
   resetTraceRuntimeForTests,
 } from "../src/lib/ai-trace/runtime";
-import type { OutcomeRecord } from "../src/lib/ai-trace/types";
+import type { OutcomeRecord, TraceStore } from "../src/lib/ai-trace/types";
 
 function makeFakeDb(selectResult: unknown[] = []) {
   const calls: { sql: string; params: unknown[] }[] = [];
@@ -279,8 +279,23 @@ describe("recordAiOutcome (T3, #91)", () => {
       tag: null,
       decidedAt: Date.now(),
       latencyToDecisionMs: 500,
+      feedbackMode: null,
+      surface: null,
+      trigger: null,
+      candidateKind: null,
     };
   }
+
+  it("a captured store handle is used instead of re-fetching the active store, so a stale handle drops the write (N2)", async () => {
+    getAiActivityConfigMock.mockResolvedValue({ keepAiActivityLog: true });
+    const writeOutcome = vi.fn();
+    await recordAiOutcome(makeOutcome("span-1:0"), {
+      writeOutcome,
+    } as unknown as TraceStore);
+    expect(writeOutcome).toHaveBeenCalledTimes(1);
+    // The active store was never consulted.
+    expect(getTraceDbMock).not.toHaveBeenCalled();
+  });
 
   it("writes nothing while the activity log is off (the opt-in gate)", async () => {
     getAiActivityConfigMock.mockResolvedValue({ keepAiActivityLog: false });

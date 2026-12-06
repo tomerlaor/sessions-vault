@@ -2,8 +2,11 @@
 // No persistence yet — see memory-store.ts and each type's doc comment.
 export type {
   AttemptRecord,
+  OutcomeCandidateKind,
+  OutcomeFeedbackMode,
   OutcomeKind,
   OutcomeRecord,
+  OutcomeSurface,
   SpanFeature,
   SpanLocality,
   SpanMode,
@@ -24,6 +27,7 @@ export { createTracingMiddleware } from "./middleware";
 export {
   SuggestionOutcomeTracker,
   suggestionId,
+  OutcomeSession,
   type Clock,
   type DecidableOutcome,
 } from "./outcomes";

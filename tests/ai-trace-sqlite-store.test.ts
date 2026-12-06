@@ -71,6 +71,10 @@ function makeOutcome(
     tag: null,
     decidedAt: Date.now(),
     latencyToDecisionMs: 500,
+    feedbackMode: null,
+    surface: null,
+    trigger: null,
+    candidateKind: null,
     ...overrides,
   };
 }
@@ -637,7 +641,7 @@ describe("SqliteTraceStore", () => {
       expect(outcomeInserts).toHaveLength(1);
       // Two rows worth of params bound in the one upserting statement — the
       // second (with the tag) is what SQLite's ON CONFLICT will keep.
-      expect(outcomeInserts[0].params).toHaveLength(2 * 7);
+      expect(outcomeInserts[0].params).toHaveLength(2 * 11);
     });
 
     it("swallows a flush failure and counts it instead of throwing", async () => {

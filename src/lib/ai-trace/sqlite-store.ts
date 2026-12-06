@@ -120,17 +120,24 @@ function attemptParams(attempt: AttemptRecord): unknown[] {
   ];
 }
 
-const OUTCOME_COLUMNS = `suggestion_id, span_id, candidate_index, outcome, tag, decided_at, latency_to_decision_ms`;
-const OUTCOME_COLUMN_COUNT = 7;
+const OUTCOME_COLUMNS = `suggestion_id, span_id, candidate_index, outcome, tag, decided_at, latency_to_decision_ms,
+  feedback_mode, surface, trigger, candidate_kind`;
+const OUTCOME_COLUMN_COUNT = 11;
 // Upsert (T3, #91): a tag chosen after the initial "rejected" decision (or
 // any other re-write for the same suggestion_id) lands on the same row
 // instead of a duplicate. span_id/candidate_index never change for a given
 // suggestion_id, so only the decision-ish columns are re-set on conflict.
+// (A tag upgrades a "dismissed" row to "rejected" with the same decided_at
+// and latency; the show-time context columns are re-sent unchanged.)
 const OUTCOME_UPSERT_CLAUSE = `ON CONFLICT(suggestion_id) DO UPDATE SET
   outcome = excluded.outcome,
   tag = excluded.tag,
   decided_at = excluded.decided_at,
-  latency_to_decision_ms = excluded.latency_to_decision_ms`;
+  latency_to_decision_ms = excluded.latency_to_decision_ms,
+  feedback_mode = excluded.feedback_mode,
+  surface = excluded.surface,
+  trigger = excluded.trigger,
+  candidate_kind = excluded.candidate_kind`;
 
 function outcomeParams(outcome: OutcomeRecord): unknown[] {
   return [
@@ -141,6 +148,10 @@ function outcomeParams(outcome: OutcomeRecord): unknown[] {
     n(outcome.tag),
     outcome.decidedAt,
     n(outcome.latencyToDecisionMs),
+    n(outcome.feedbackMode),
+    n(outcome.surface),
+    n(outcome.trigger),
+    n(outcome.candidateKind),
   ];
 }
 

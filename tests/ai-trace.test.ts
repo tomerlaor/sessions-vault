@@ -359,6 +359,10 @@ describe("MemoryTraceStore", () => {
       tag: null,
       decidedAt: 100,
       latencyToDecisionMs: 50,
+      feedbackMode: null,
+      surface: null,
+      trigger: null,
+      candidateKind: null,
     });
     expect(store.outcomes).toHaveLength(1);
 
@@ -370,6 +374,10 @@ describe("MemoryTraceStore", () => {
       tag: "too_cheesy",
       decidedAt: 100,
       latencyToDecisionMs: 50,
+      feedbackMode: null,
+      surface: null,
+      trigger: null,
+      candidateKind: null,
     });
 
     expect(store.outcomes).toHaveLength(1);

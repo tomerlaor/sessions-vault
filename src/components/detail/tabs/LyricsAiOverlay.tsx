@@ -24,18 +24,32 @@ import {
 } from "../../../db/queries/lyrics-ai";
 import { generateStyleSummary, resolveFeatureConfig } from "../../../lib/ai";
 import {
+  applyRankedCandidates,
+  buildLyricsCandidatesPrompt,
   buildLyricsSuggestionPrompt,
   buildLyricsPopupPrompt,
   buildNextWordOptionsPrompt,
+  candidateAnnouncement,
+  candidateIndicatorLabel,
   chorusMirrorLine,
+  currentCandidateHint,
+  cycleCandidateSet,
+  cycleShortcutLabel,
+  computeCandidateTarget,
+  detectHebrewContext,
   determineSuggestionMode,
+  EMPTY_CANDIDATE_SET,
   isHebrew,
+  type CandidateSetState,
   lyricsInlinePromptId,
   lyricsPopupPromptId,
   nextWordOptionsPromptId,
   normalizeNextWordOptions,
   PROMPT_VERSION,
+  rankLineCandidates,
   sanitizePopupSuggestions,
+  singleCandidateSet,
+  usesLineCandidates,
   verifyNextWordRhymes,
 } from "../../../lib/lyrics-ai";
 import { smartJoinCompletion } from "../../../lib/lyrics-join";
@@ -52,11 +66,13 @@ import {
   requestStreamSuggestion,
   requestNextWordOptions,
   requestPopupSuggestions,
+  requestLyricsLineCandidates,
   withTimeoutSignal,
   timeoutMessage,
   type RunSignature,
   type NextWordOptionsResult,
   type PopupSuggestionsResult,
+  type LyricsLineCandidatesCacheResult,
 } from "../../../lib/lyrics-ai-request";
 import {
   lyricsOverlayOnAIConfigChange,
@@ -69,10 +85,8 @@ import {
   recordAiOutcome,
 } from "../../../lib/ai-trace/runtime";
 import {
-  SuggestionOutcomeTracker,
-  suggestionId,
+  OutcomeSession,
   beginPendingOutcome,
-  applyTagAndRelease,
 } from "../../../lib/ai-trace/outcomes";
 import LyricsCloudConsentModal from "../../shared/LyricsCloudConsentModal";
 import type {
@@ -89,11 +103,26 @@ import type {
 const streamCache = new LruCache<string, string>(50);
 const nextWordCache = new LruCache<string, NextWordOptionsResult>(50);
 const popupCache = new LruCache<string, PopupSuggestionsResult>(50);
+const lineCandidatesCache = new LruCache<
+  string,
+  LyricsLineCandidatesCacheResult
+>(50);
 
 export interface LyricsAiOverlayHandle {
   hasSuggestion: () => boolean;
   acceptSuggestion: () => void;
   dismissSuggestion: () => void;
+  // Takes the current suggestion off screen WITHOUT recording a dismissal or
+  // a style rejection (cursor movement, non-editing chords). Open outcomes
+  // resolve as "superseded".
+  clearSuggestion: () => void;
+  // R5: Alt+]/Alt+[ — cycle through the current line-level mode's
+  // candidates (completion/next_line/alternative, inline mode only).
+  // Returns whether a cycle actually happened — false for 0/1 candidates
+  // and for next_word, so callers (LyricsTab's onKeyDown) know not to
+  // preventDefault/swallow the key when there's nothing to cycle.
+  cycleNextCandidate: () => boolean;
+  cyclePrevCandidate: () => boolean;
 }
 
 interface PopupItem {
@@ -118,11 +147,29 @@ interface Props {
   onInsert: (text: string, mode: LyricSuggestionMode) => void;
 }
 
+// Mirrors useProjectShortcuts.ts's Mac detection exactly, so the cycle
+// shortcut's visible/spoken label agrees with the shortcut's real behavior.
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad/.test(navigator.platform ?? "");
+
 const DEFAULT_CFG: LyricsAIConfig = {
   enabled: false,
   mode: "inline",
   enabledModes: ["completion"],
   feedbackMode: "minimal",
+};
+
+// Visually hidden but still reachable by screen readers — used for the
+// candidate badge's full spoken sentence so the decorative visible bits
+// (the "1/3", the shortcut label) don't also get announced and double-speak.
+const VISUALLY_HIDDEN_STYLE: React.CSSProperties = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  overflow: "hidden",
+  clip: "rect(0 0 0 0)",
+  whiteSpace: "nowrap",
 };
 
 const BACKDROP_STYLE: React.CSSProperties = {
@@ -165,6 +212,18 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     const [currentSuggestion, setCurrentSuggestion] = useState<string | null>(
       null,
     );
+    // R5: completion/next_line/alternative's validated/ranked candidates
+    // (best first). `currentSuggestion`/`ghostText` always mirror
+    // `candidateSet.candidates[candidateSet.index]` for these modes — kept
+    // as separate state (rather than derived at render time) so
+    // handleAccept/Tab can read a single `currentSuggestion` the same way
+    // it already does for next_word. Empty/length-1 means "nothing to
+    // cycle" — the "1/3" indicator and Alt+]/Alt+[ are no-ops in that case.
+    // The set's transitions (apply/cycle/clear) are a pure reducer in
+    // lyrics-ai.ts, unit-tested there — this repo has no React testing
+    // harness to exercise them as real setState calls.
+    const [candidateSet, setCandidateSet] =
+      useState<CandidateSetState>(EMPTY_CANDIDATE_SET);
     const [currentMode, setCurrentMode] = useState<LyricSuggestionMode | null>(
       null,
     );
@@ -197,33 +256,36 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     const tagTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
       undefined,
     );
-    // Pure accept/reject/dismiss/supersede/expire state machine (T3, #91) —
-    // keyed by suggestion_id, shared across this overlay instance's whole
-    // lifetime so a later batch can supersede an earlier undecided one.
-    const outcomeTracker = useRef(new SuggestionOutcomeTracker()).current;
-    // The span (if any) behind whatever is currently in currentSuggestion —
-    // candidateIndex is always 0 there (the single ghost-text/Tab-accept
-    // slot; popup items carry their own spanId/candidateIndex directly).
-    const currentSuggestionSpanIdRef = useRef<string | null>(null);
+    // The whole outcome wiring (T3, #91) lives in a pure OutcomeSession so
+    // it is unit-testable without React: it owns the tracker, which span is
+    // "active" (what Tab/Esc act on — reset on every clear so a stale span
+    // from an earlier request can never be accepted), and which trace-store
+    // handle each batch was requested with. Writes go through
+    // recordAiOutcome with that captured handle (dropped if the log was
+    // cleared in between).
+    const outcomeSession = useRef(
+      new OutcomeSession((record, store) => {
+        void recordAiOutcome(record, store);
+      }),
+    ).current;
+    const outcomeTracker = outcomeSession.tracker;
 
-    // Resolves whatever is still open (shown, undecided) in the tracker as
-    // "superseded" — called right before a new batch of candidates
-    // replaces an old one that was never accepted/rejected/dismissed (T3,
-    // #91).
+    // The UI is about to clear/replace what it shows: resolve whatever is
+    // still open as "superseded" (and forget the active span) so an aborted,
+    // empty or failed follow-up request cannot leave the old suggestion to
+    // expire at unmount hours later.
     const supersedeOpenSuggestions = useCallback(() => {
-      for (const record of outcomeTracker.supersedeOpen())
-        void recordAiOutcome(record);
-    }, [outcomeTracker]);
+      outcomeSession.clear();
+    }, [outcomeSession]);
 
     // Unmount or a project switch that discards this overlay instance
     // (T3, #91): whatever suggestion is still open never got a decision —
     // record it as expired rather than leaving it open forever.
     useEffect(() => {
       return () => {
-        for (const record of outcomeTracker.expireOpen())
-          void recordAiOutcome(record);
+        outcomeSession.expire();
       };
-    }, [project.id, outcomeTracker]);
+    }, [project.id, outcomeSession]);
 
     // The AI config includes the API key, which is read from the OS keychain
     // (and may prompt for the password), so only load it once consent (if
@@ -367,8 +429,8 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         supersedeOpenSuggestions();
         setGhostText("");
         setCurrentSuggestion(null);
-        currentSuggestionSpanIdRef.current = null;
         setPopupItems([]);
+        setCandidateSet(EMPTY_CANDIDATE_SET);
         setStatus("idle");
         return;
       }
@@ -400,7 +462,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
-          currentSuggestionSpanIdRef.current = null;
+          setCandidateSet(EMPTY_CANDIDATE_SET);
           setPopupItems([]);
           setStatus("idle");
           return;
@@ -455,7 +517,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
-          currentSuggestionSpanIdRef.current = null;
+          setCandidateSet(EMPTY_CANDIDATE_SET);
           setPopupItems([]);
           setStatus("loading");
           try {
@@ -513,11 +575,17 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               setStatus("idle");
               return;
             }
-            supersedeOpenSuggestions();
-            if (spanId) {
-              const shownSpanId = spanId;
-              options.forEach((_, i) => outcomeTracker.show(shownSpanId, i));
-            }
+            outcomeSession.present({
+              spanId,
+              store,
+              count: options.length,
+              surface: "next_word",
+              feedbackMode: cfg.feedbackMode,
+              trigger: "debounce",
+              kinds: options.map((o) =>
+                o.kind === "rhyme" ? "rhyme" : "natural",
+              ),
+            });
             setPopupItems(
               options.map((o, i) => ({
                 mode: "next_word",
@@ -529,7 +597,6 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             );
             // Tab accepts the first (most natural) option.
             setCurrentSuggestion(options[0].text);
-            currentSuggestionSpanIdRef.current = spanId;
             setStatus("ready");
             lastSignatureRef.current = signature;
           } catch (err) {
@@ -571,6 +638,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                   aiConfig,
                   system,
                   prompt,
+                  enabledModes: cfg.enabledModes,
                   signal,
                   cache: popupCache,
                   trace: ctx,
@@ -596,11 +664,14 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               lineTextBeforeCursor,
               draft,
             );
-            supersedeOpenSuggestions();
-            if (spanId) {
-              const shownSpanId = spanId;
-              sanitized.forEach((_, i) => outcomeTracker.show(shownSpanId, i));
-            }
+            outcomeSession.present({
+              spanId,
+              store,
+              count: sanitized.length,
+              surface: "popup",
+              feedbackMode: cfg.feedbackMode,
+              trigger: "debounce",
+            });
             setPopupItems(
               sanitized.map((item, i) => ({
                 ...item,
@@ -622,27 +693,39 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               }, 6000);
             }
           }
-        } else if (mode !== "next_word") {
+        } else if (mode === "completion") {
+          // M4 (R5 review, owner decision): completion keeps the ORIGINAL
+          // streaming path — see /workspace/evals-1202-r5/review-pr141.md
+          // §3 Q1. The structured multi-candidate call made completion
+          // ~2.5x slower (TTFT) for no measurable pass-rate gain, so only
+          // next_line/alternative (below) use it. No "1/3" indicator, no
+          // fit hint, no structured call — candidateSet is always a
+          // single-entry set here. rankLineCandidates' completion handling
+          // (prefix echo, afterCursor trim, joined-line scoring) stays for
+          // a future lazy-alternates follow-up; it's unused by this path.
+          const hebrew = detectHebrewContext(baseInput);
+          const { store, salt } = await getActiveTraceStore();
+          const allow = chorusMirrorLine(draft, selectionStart, false);
+
+          // Resolve whatever is still on screen before clearing it (T3, #91).
           supersedeOpenSuggestions();
           setGhostText("");
           setCurrentSuggestion(null);
-          currentSuggestionSpanIdRef.current = null;
+          setCandidateSet(EMPTY_CANDIDATE_SET);
           setStatus("loading");
+          const { system, prompt } = buildLyricsSuggestionPrompt({
+            ...baseInput,
+            mode: "completion",
+          });
           try {
-            const { system, prompt } = buildLyricsSuggestionPrompt({
-              ...baseInput,
-              mode,
-            });
-            const hebrew = isHebrew(draft || currentLine);
-            const { store, salt } = await getActiveTraceStore();
             const result = await traced(
               {
                 feature: "lyrics",
                 operation: "stream_suggestion",
-                mode,
+                mode: "completion",
                 trigger: "debounce",
                 projectRef: project.id,
-                promptId: lyricsInlinePromptId(mode, hebrew),
+                promptId: lyricsInlinePromptId("completion", hebrew),
                 promptVersion: PROMPT_VERSION,
                 store,
                 salt,
@@ -652,7 +735,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 ctx.span.lang = hebrew ? "he" : "en";
                 return requestStreamSuggestion({
                   aiConfig,
-                  cacheMode: mode,
+                  cacheMode: "completion",
                   system,
                   prompt,
                   signal,
@@ -689,24 +772,14 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             }
             // Shared with the eval runner (scripts/lyrics-eval/runner.ts) so
             // what's shown/inserted here is what gets scored there.
-            // applyCopyGuard also catches a verbatim repeat of an existing
-            // lyric line (R6 review §7.1) — the model's own no-repeat rule
-            // can lose to a stronger instruction (e.g. a repeated-chorus
-            // note), and the guard is the safety net for that. `allow`
-            // exempts the one line the prompt explicitly told it to mirror
-            // (sectionContextLine's chorus-mirror wording, lyrics-ai.ts).
             let suggestion = result.value
-              ? applyCopyGuard(result.value, mode, {
+              ? applyCopyGuard(result.value, "completion", {
                   lyrics: draft,
                   linePrefix: lineTextBeforeCursor,
-                  allow: chorusMirrorLine(
-                    draft,
-                    selectionStart,
-                    mode === "next_line",
-                  ),
+                  allow,
                 })
               : "";
-            if (suggestion && mode === "completion") {
+            if (suggestion) {
               // #79: don't let a completion duplicate text the writer
               // already has after the cursor on this line.
               const afterCursor = currentLine.slice(
@@ -715,11 +788,17 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               suggestion = trimRepeatedTail(suggestion, afterCursor);
             }
             if (suggestion) {
-              supersedeOpenSuggestions();
-              if (spanId) outcomeTracker.show(spanId, 0);
+              outcomeSession.present({
+                spanId,
+                store,
+                count: 1,
+                surface: "ghost",
+                feedbackMode: cfg.feedbackMode,
+                trigger: "debounce",
+              });
+              setCandidateSet(singleCandidateSet(suggestion));
               setGhostText(suggestion);
               setCurrentSuggestion(suggestion);
-              currentSuggestionSpanIdRef.current = spanId;
               setStatus("ready");
               lastSignatureRef.current = signature;
             } else {
@@ -730,9 +809,135 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               supersedeOpenSuggestions();
               setGhostText("");
               setCurrentSuggestion(null);
-              currentSuggestionSpanIdRef.current = null;
               setStatus("idle");
             }
+          } catch (err) {
+            if (isCurrent()) {
+              setGhostText("");
+              setErrorMsg(
+                err instanceof Error ? err.message : "AI request failed",
+              );
+              setStatus("error");
+              setTimeout(() => {
+                setStatus("idle");
+                setErrorMsg(null);
+              }, 6000);
+            }
+          }
+        } else if (usesLineCandidates(mode)) {
+          // next_line/alternative: one structured call (ai.ts's
+          // generateLyricsLineCandidates) asking for several candidates at
+          // once, then validate/rank/dedupe locally (lyrics-ai.ts's
+          // rankLineCandidates). No streaming fallback — unlike completion,
+          // these fire on a deliberate action (finishing a line / selecting
+          // text), not on every keystroke, so a plain error is the right
+          // outcome on failure.
+          const hebrew = detectHebrewContext(baseInput);
+          const { store, salt } = await getActiveTraceStore();
+          const allow = chorusMirrorLine(
+            draft,
+            selectionStart,
+            mode === "next_line",
+          );
+
+          // Resolve whatever is still on screen before clearing it (T3, #91).
+          supersedeOpenSuggestions();
+          setGhostText("");
+          setCurrentSuggestion(null);
+          setCandidateSet(EMPTY_CANDIDATE_SET);
+          setStatus("loading");
+          try {
+            const candidateInput = { ...baseInput, mode };
+            const { system, prompt } =
+              buildLyricsCandidatesPrompt(candidateInput);
+            // M2 (R5 review): the decisions "generate, then decide" path's
+            // generator is a plain generateText call — it must never see
+            // the structured prompt's "return JSON in the candidates
+            // array..." instruction, or its reply sanitizes to "{" or a
+            // truncated JSON fragment. Build the plain single-line prompt
+            // pair here too so ai.ts can pick the right one per path.
+            const singleLine = buildLyricsSuggestionPrompt(candidateInput);
+            const target = computeCandidateTarget(candidateInput);
+            const result = await traced(
+              {
+                feature: "lyrics",
+                operation: "line_candidates",
+                mode,
+                trigger: "debounce",
+                projectRef: project.id,
+                promptId: lyricsInlinePromptId(mode, hebrew),
+                promptVersion: PROMPT_VERSION,
+                store,
+                salt,
+              },
+              (ctx) => {
+                spanId = store ? ctx.spanId : null;
+                ctx.span.lang = hebrew ? "he" : "en";
+                return requestLyricsLineCandidates({
+                  aiConfig,
+                  cacheMode: mode,
+                  system,
+                  prompt,
+                  singleLine,
+                  signal,
+                  cache: lineCandidatesCache,
+                  trace: ctx,
+                });
+              },
+            );
+            if (!isCurrent()) return;
+            if (result.status === "aborted") {
+              setGhostText("");
+              setStatus("idle");
+              return;
+            }
+            if (result.status === "timeout") {
+              setGhostText("");
+              setErrorMsg(timeoutMessage(aiConfig.provider));
+              setStatus("error");
+              setTimeout(() => {
+                setStatus("idle");
+                setErrorMsg(null);
+              }, 6000);
+              return;
+            }
+
+            const ranked = rankLineCandidates(
+              result.value.candidates.map((c) => c.text),
+              {
+                mode,
+                textBeforeCursor: lineTextBeforeCursor,
+                textAfterCursor: currentLine.slice(lineTextBeforeCursor.length),
+                lyrics: draft,
+                allow,
+                target,
+              },
+            );
+
+            if (ranked.candidates.length > 0) {
+              const nextSet = applyRankedCandidates(ranked);
+              // candidate_index is the post-ranking DISPLAY order (what Alt+]
+              // cycles through), which is what candidateSet.index tracks.
+              outcomeSession.present({
+                spanId,
+                store,
+                count: nextSet.candidates.length,
+                surface: "ghost",
+                feedbackMode: cfg.feedbackMode,
+                trigger: "debounce",
+              });
+              setCandidateSet(nextSet);
+              setGhostText(nextSet.candidates[0]);
+              setCurrentSuggestion(nextSet.candidates[0]);
+              setStatus("ready");
+              lastSignatureRef.current = signature;
+              return;
+            }
+
+            supersedeOpenSuggestions();
+            setGhostText("");
+            setCurrentSuggestion(null);
+            setStatus("idle");
           } catch (err) {
             if (isCurrent()) {
               setGhostText("");
@@ -769,7 +974,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       globalProfile,
       projectProfile,
       debouncer,
-      outcomeTracker,
+      outcomeSession,
       supersedeOpenSuggestions,
     ]);
 
@@ -827,18 +1032,11 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         onInsert(toInsert, mode);
         setGhostText("");
         setCurrentSuggestion(null);
-        currentSuggestionSpanIdRef.current = null;
+        setCandidateSet(EMPTY_CANDIDATE_SET);
         setStatus("idle");
         setPopupItems([]);
 
-        if (spanId) {
-          const { accepted, superseded } =
-            outcomeTracker.acceptAndSupersedeSiblings(
-              suggestionId(spanId, candidateIndex),
-            );
-          if (accepted) void recordAiOutcome(accepted);
-          for (const record of superseded) void recordAiOutcome(record);
-        }
+        outcomeSession.accept(spanId, candidateIndex);
 
         await Promise.all([
           logStyleEvent({
@@ -867,7 +1065,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         selectionStart,
         onInsert,
         project.id,
-        outcomeTracker,
+        outcomeSession,
         triggerProfileRegenIfNeeded,
       ],
     );
@@ -881,24 +1079,16 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       ) => {
         setGhostText("");
         setCurrentSuggestion(null);
-        currentSuggestionSpanIdRef.current = null;
+        setCandidateSet(EMPTY_CANDIDATE_SET);
         setStatus("idle");
         setPopupItems([]);
 
-        // Written unconditionally, in both feedback modes — metadata only,
-        // no suggestion text (T3, #91). Only the "tagged" mode can later
-        // upgrade this same row to "rejected" with a reason via the tag
-        // chip below; "minimal" mode has no such gesture, so it stays
-        // "dismissed".
-        let outcomeId: string | null = null;
-        if (spanId) {
-          outcomeId = suggestionId(spanId, candidateIndex);
-          const kind = cfg.feedbackMode === "tagged" ? "rejected" : "dismissed";
-          const { decided, superseded } =
-            outcomeTracker.decideAndSupersedeSiblings(outcomeId, kind);
-          if (decided) void recordAiOutcome(decided);
-          for (const record of superseded) void recordAiOutcome(record);
-        }
+        // Esc / any other non-Tab keystroke: "dismissed" in BOTH feedback
+        // modes — the same gesture gets the same label (T3, #91 review M1).
+        // Only an explicit tag choice below upgrades the row to "rejected".
+        // Siblings in the set are closed as "not_chosen". Metadata only, no
+        // suggestion text.
+        const outcomeId = outcomeSession.dismiss(spanId, candidateIndex);
 
         if (cfg.feedbackMode === "tagged") {
           const [eventId] = await Promise.all([
@@ -931,7 +1121,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           tagTimerRef.current = setTimeout(() => {
             setTagChipVisible(false);
             setPendingTagEventId(null);
-            if (outcomeId) outcomeTracker.release(outcomeId);
+            if (outcomeId) outcomeSession.release(outcomeId);
             if (pendingOutcomeIdRef.current === outcomeId) {
               pendingOutcomeIdRef.current = null;
             }
@@ -939,8 +1129,69 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           }, 3000);
         }
       },
-      [cfg.feedbackMode, project.id, outcomeTracker],
+      [cfg.feedbackMode, project.id, outcomeSession, outcomeTracker],
     );
+
+    const cycleCandidate = useCallback(
+      (direction: 1 | -1): boolean => {
+        if (cfg.mode !== "inline" || candidateSet.candidates.length <= 1) {
+          return false;
+        }
+        const next = cycleCandidateSet(candidateSet, direction);
+        setCandidateSet(next);
+        setGhostText(next.candidates[next.index]);
+        setCurrentSuggestion(next.candidates[next.index]);
+        return true;
+      },
+      [cfg.mode, candidateSet],
+    );
+
+    // Mirrors handleAccept's completion-mode join exactly, so what's shown
+    // as ghost text here is always what Tab/accept would actually insert.
+    const displayGhostText =
+      currentMode === "completion"
+        ? smartJoinCompletion(draft.slice(0, selectionStart), ghostText)
+        : ghostText;
+
+    const showCandidateMeta =
+      cfg.mode === "inline" &&
+      currentMode !== "next_word" &&
+      !!ghostText &&
+      (candidateSet.candidates.length > 1 ||
+        currentCandidateHint(candidateSet) !== null);
+
+    // R5 review nit (a11y): the aria-live region must mount EMPTY and have
+    // its real text set in a follow-up effect — a screen reader can miss
+    // content that's already present the instant the live region itself
+    // appears, since there's no "change" for it to react to. liveRegionRef
+    // tracks whether this particular showing has already gone through that
+    // empty-then-filled sequence, so cycling within an already-mounted
+    // region (where content changes are picked up normally) just updates
+    // the text directly instead of re-blanking it.
+    const liveRegionMountedRef = useRef(false);
+    const [liveAnnouncement, setLiveAnnouncement] = useState("");
+    useEffect(() => {
+      if (!showCandidateMeta) {
+        liveRegionMountedRef.current = false;
+        setLiveAnnouncement("");
+        return;
+      }
+      const sentence = candidateAnnouncement({
+        index: candidateSet.index,
+        total: candidateSet.candidates.length,
+        text: displayGhostText,
+        fitHint: currentCandidateHint(candidateSet),
+        isMac: IS_MAC,
+        includeShortcut: candidateSet.announceShortcut,
+      });
+      if (!liveRegionMountedRef.current) {
+        liveRegionMountedRef.current = true;
+        setLiveAnnouncement("");
+        const id = setTimeout(() => setLiveAnnouncement(sentence), 0);
+        return () => clearTimeout(id);
+      }
+      setLiveAnnouncement(sentence);
+    }, [showCandidateMeta, candidateSet, displayGhostText]);
 
     useImperativeHandle(
       ref,
@@ -953,8 +1204,8 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             handleAccept(
               currentSuggestion,
               currentMode,
-              currentSuggestionSpanIdRef.current,
-              0,
+              outcomeSession.activeSpanId,
+              candidateSet.index,
             );
         },
         dismissSuggestion: () => {
@@ -962,17 +1213,41 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             handleReject(
               currentSuggestion,
               currentMode,
-              currentSuggestionSpanIdRef.current,
-              0,
+              outcomeSession.activeSpanId,
+              candidateSet.index,
             );
           } else {
+            // Nothing keyboard-actionable is shown (no currentSuggestion), so
+            // there is no outcome to decide. Popup rows have no keyboard
+            // dismissal path: they stay "open" until a new batch supersedes
+            // them or the overlay unmounts (expired), and are decided only by
+            // a click. Deliberately does not touch the outcome session.
             setGhostText("");
             setCurrentSuggestion(null);
+            setCandidateSet(EMPTY_CANDIDATE_SET);
             setStatus("idle");
           }
         },
+        clearSuggestion: () => {
+          outcomeSession.clear();
+          setGhostText("");
+          setCurrentSuggestion(null);
+          setCandidateSet(EMPTY_CANDIDATE_SET);
+          setStatus("idle");
+        },
+        cycleNextCandidate: () => cycleCandidate(1),
+        cyclePrevCandidate: () => cycleCandidate(-1),
       }),
-      [cfg.mode, currentSuggestion, currentMode, handleAccept, handleReject],
+      [
+        cfg.mode,
+        currentSuggestion,
+        currentMode,
+        handleAccept,
+        handleReject,
+        cycleCandidate,
+        candidateSet.index,
+        outcomeSession,
+      ],
     );
 
     if (!cfg.enabled) return null;
@@ -982,7 +1257,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         <div
           style={{
             position: "absolute",
-            right: 10,
+            insetInlineEnd: 10,
             top: 8,
             fontSize: 11,
             color: "var(--text-3)",
@@ -1014,7 +1289,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         <div
           style={{
             position: "absolute",
-            right: 10,
+            insetInlineEnd: 10,
             top: 8,
             fontSize: 11,
             color: "var(--text-3)",
@@ -1027,12 +1302,22 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       );
     }
 
-    // Mirrors handleAccept's completion-mode join exactly, so what's shown
-    // here as ghost text is always what Tab/accept would actually insert.
-    const displayGhostText =
-      currentMode === "completion"
-        ? smartJoinCompletion(draft.slice(0, selectionStart), ghostText)
-        : ghostText;
+    // R5: the "1/3"-style cycling indicator — only for
+    // completion/next_line/alternative's ghost text (next_word's options
+    // render as a list below, not as ghost text). null when there's
+    // nothing to say (a single candidate), so no indicator renders then.
+    const candidateLabel =
+      currentMode && currentMode !== "next_word"
+        ? candidateIndicatorLabel(
+            candidateSet.index,
+            candidateSet.candidates.length,
+          )
+        : null;
+    // Whether there's actually something to cycle to — also gates the
+    // discoverability shortcut label, so it never appears next to a hidden
+    // or single-candidate indicator.
+    const canCycleCandidates = candidateLabel !== null;
+    const fitHint = currentCandidateHint(candidateSet);
 
     return (
       <>
@@ -1063,6 +1348,48 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 </span>
               )}
             </div>
+          </div>
+        )}
+
+        {showCandidateMeta && (
+          <div
+            style={{
+              position: "absolute",
+              insetInlineEnd: 10,
+              top: 8,
+              display: "flex",
+              gap: 6,
+              alignItems: "center",
+              fontSize: 10.5,
+              color: "var(--text-muted)",
+              pointerEvents: "none",
+              zIndex: 5,
+            }}
+          >
+            <span aria-hidden="true" style={{ display: "flex", gap: 6 }}>
+              {candidateLabel && <span>{candidateLabel}</span>}
+              {canCycleCandidates && <span>{cycleShortcutLabel(IS_MAC)}</span>}
+              {fitHint && (
+                <span style={{ fontStyle: "italic" }}>
+                  {fitHint.rhymeWord ? (
+                    <>
+                      {"may not rhyme with “"}
+                      <bdi>{fitHint.rhymeWord}</bdi>
+                      {`”${fitHint.length ? ` and may be too ${fitHint.length}` : ""}`}
+                    </>
+                  ) : (
+                    fitHint.length && `may be too ${fitHint.length}`
+                  )}
+                </span>
+              )}
+            </span>
+            <span
+              aria-live="polite"
+              aria-atomic="true"
+              style={VISUALLY_HIDDEN_STYLE}
+            >
+              {liveAnnouncement}
+            </span>
           </div>
         )}
 
@@ -1190,12 +1517,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                   if (pendingTagEventId)
                     await updateEventTag(pendingTagEventId, tag);
                   if (pendingOutcomeId) {
-                    const record = applyTagAndRelease(
-                      outcomeTracker,
-                      pendingOutcomeId,
-                      tag,
-                    );
-                    if (record) void recordAiOutcome(record);
+                    outcomeSession.tag(pendingOutcomeId, tag);
                   }
                   pendingOutcomeIdRef.current = null;
                   setTagChipVisible(false);

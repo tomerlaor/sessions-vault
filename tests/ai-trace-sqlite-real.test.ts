@@ -128,6 +128,10 @@ function makeOutcome(
     tag: null,
     decidedAt: Date.now(),
     latencyToDecisionMs: 500,
+    feedbackMode: null,
+    surface: null,
+    trigger: null,
+    candidateKind: null,
     ...overrides,
   };
 }
@@ -530,6 +534,98 @@ describe.skipIf(!DatabaseSync)(
         [],
       );
       expect(remaining.map((r) => r.suggestion_id)).toEqual(["fresh-orphan:0"]);
+    });
+
+    it("(i) two writes for the same suggestion_id in ONE flush batch upsert to a single row — the later one wins, no UNIQUE failure (T3, #91 review)", async () => {
+      await setup();
+      const store = new SqliteTraceStore(async () => db);
+      stores.push(store);
+      await store.prune();
+
+      store.writeOutcome(
+        makeOutcome("span-1:0", { outcome: "dismissed", tag: null }),
+      );
+      store.writeOutcome(
+        makeOutcome("span-1:0", { outcome: "rejected", tag: "too_cheesy" }),
+      );
+      await store.flush();
+
+      const rows = await db.select<
+        { suggestion_id: string; outcome: string; tag: string | null }[]
+      >(`SELECT suggestion_id, outcome, tag FROM ai_outcomes`, []);
+      expect(rows).toEqual([
+        { suggestion_id: "span-1:0", outcome: "rejected", tag: "too_cheesy" },
+      ]);
+    });
+
+    it("(j) the show-time context columns and a NULL latency round-trip (T3, #91 review M2/M3)", async () => {
+      await setup();
+      const store = new SqliteTraceStore(async () => db);
+      stores.push(store);
+      await store.prune();
+
+      store.writeOutcome(
+        makeOutcome("span-1:1", {
+          outcome: "not_chosen",
+          latencyToDecisionMs: null,
+          feedbackMode: "tagged",
+          surface: "next_word",
+          trigger: "debounce",
+          candidateKind: "rhyme",
+        }),
+      );
+      await store.flush();
+
+      const [row] = await db.select<Record<string, unknown>[]>(
+        `SELECT outcome, latency_to_decision_ms, feedback_mode, surface, trigger, candidate_kind FROM ai_outcomes`,
+        [],
+      );
+      expect(row).toEqual({
+        outcome: "not_chosen",
+        latency_to_decision_ms: null,
+        feedback_mode: "tagged",
+        surface: "next_word",
+        trigger: "debounce",
+        candidate_kind: "rhyme",
+      });
+    });
+
+    it("(k) runMigrations adds the new ai_outcomes columns to a T2-era table, keeps its rows, and is idempotent", async () => {
+      dir = mkdtempSync(join(tmpdir(), "ai-trace-real-"));
+      pool = new ConnectionPool(join(dir, "ai-traces.db"), 3);
+      db = makePooledTraceDb(pool);
+      await db.execute(
+        `CREATE TABLE ai_outcomes (
+          suggestion_id TEXT PRIMARY KEY,
+          span_id TEXT NOT NULL,
+          candidate_index INTEGER NOT NULL,
+          outcome TEXT NOT NULL,
+          tag TEXT,
+          decided_at INTEGER NOT NULL,
+          latency_to_decision_ms INTEGER
+        )`,
+        [],
+      );
+      await db.execute(
+        `INSERT INTO ai_outcomes VALUES ('old:0', 'old', 0, 'accepted', NULL, 1, 2)`,
+        [],
+      );
+
+      await runMigrations(db);
+      await runMigrations(db);
+
+      const cols = await db.select<{ name: string }[]>(
+        `PRAGMA table_info(ai_outcomes)`,
+        [],
+      );
+      const names = cols.map((c) => c.name);
+      for (const c of ["feedback_mode", "surface", "trigger", "candidate_kind"])
+        expect(names.filter((n) => n === c)).toHaveLength(1);
+      const rows = await db.select<{ suggestion_id: string; surface: null }[]>(
+        `SELECT suggestion_id, surface FROM ai_outcomes`,
+        [],
+      );
+      expect(rows).toEqual([{ suggestion_id: "old:0", surface: null }]);
     });
   },
 );
