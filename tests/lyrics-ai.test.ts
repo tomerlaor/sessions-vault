@@ -7,24 +7,29 @@ import {
   candidateAnnouncement,
   candidateIndicatorLabel,
   computeCandidateTarget,
+  computeLineFitHint,
   currentCandidateHint,
   cycleCandidateIndex,
   cycleCandidateSet,
   cycleShortcutLabel,
   determineSuggestionMode,
   EMPTY_CANDIDATE_SET,
+  formatFitHint,
+  isIdenticalRhymeWord,
   isModifierOnlyKey,
+  keydownAction,
   type LineFitHint,
-  lineFitHint,
   lyricsCycleDirection,
   normalizeNextWord,
   buildNextWordOptionsPrompt,
   normalizeNextWordOptions,
   type RankLineCandidatesResult,
   rankLineCandidates,
+  rhymeAccepted,
   sanitizePopupSuggestions,
   sanitizeSuggestion,
   singleCandidateSet,
+  usesLineCandidates,
   verifyNextWordRhymes,
 } from "../src/lib/lyrics-ai";
 import { loadEnglishDict } from "../src/lib/prosody";
@@ -134,6 +139,22 @@ describe("buildLyricsPopupPrompt", () => {
     expect(system).toContain("completion");
     expect(system).toContain("next_line");
     expect(system).not.toContain("alternative");
+  });
+});
+
+// M4 (R5 review, owner decision): the single source of truth for "which
+// modes use the structured multi-candidate call" — used by both
+// LyricsAiOverlay.tsx and scripts/lyrics-eval/runner.ts so they can never
+// disagree about where completion goes.
+describe("usesLineCandidates", () => {
+  it("is true only for next_line and alternative", () => {
+    expect(usesLineCandidates("next_line")).toBe(true);
+    expect(usesLineCandidates("alternative")).toBe(true);
+  });
+
+  it("is false for completion and next_word", () => {
+    expect(usesLineCandidates("completion")).toBe(false);
+    expect(usesLineCandidates("next_word")).toBe(false);
   });
 });
 
@@ -554,6 +575,44 @@ describe("next_word options", () => {
       kind: "continuation" as const,
     }));
     expect(normalizeNextWordOptions(many, "x ")).toHaveLength(5);
+  });
+});
+
+// M5 (R5 review): the one place deciding what counts as "rhymes enough" —
+// shared by verifyNextWordRhymes and rankLineCandidates so the badge and
+// the candidate validator/ranker can never drift apart.
+describe("rhymeAccepted", () => {
+  it("English accepts perfect and slant, rejects none", () => {
+    expect(rhymeAccepted("perfect", "en")).toBe(true);
+    expect(rhymeAccepted("slant", "en")).toBe(true);
+    expect(rhymeAccepted("none", "en")).toBe(false);
+  });
+
+  it("Hebrew accepts only perfect — a slant is a rhyme MISS", () => {
+    expect(rhymeAccepted("perfect", "he")).toBe(true);
+    expect(rhymeAccepted("slant", "he")).toBe(false);
+    expect(rhymeAccepted("none", "he")).toBe(false);
+  });
+});
+
+// M5 (R5 review): a candidate whose end word IS the rhyme target word is a
+// rime identique, not a rhyme — rhymes() calls it "perfect" by
+// construction, so callers must guard against it themselves.
+describe("isIdenticalRhymeWord", () => {
+  it("is true for the same word regardless of case", () => {
+    expect(isIdenticalRhymeWord("Door", "door")).toBe(true);
+  });
+
+  it("ignores wrapping punctuation", () => {
+    expect(isIdenticalRhymeWord("“door”", "door.")).toBe(true);
+  });
+
+  it("ignores niqqud on either side", () => {
+    expect(isIdenticalRhymeWord("לַיְלָה", "לילה")).toBe(true);
+  });
+
+  it("is false for genuinely different words, even if they rhyme", () => {
+    expect(isIdenticalRhymeWord("door", "more")).toBe(false);
   });
 });
 
@@ -2341,14 +2400,14 @@ describe("candidate-set reducer (applyRankedCandidates / cycleCandidateSet / cur
   it("currentCandidateHint follows the index as the writer cycles", () => {
     const set = applyRankedCandidates(
       rankedResult([
-        { text: "a", fitHint: "may not rhyme" },
-        { text: "b", fitHint: "may not match the length" },
+        { text: "a", fitHint: { rhymeWord: "door" } },
+        { text: "b", fitHint: { length: "long" } },
       ]),
     );
-    expect(currentCandidateHint(set)).toBe("may not rhyme");
-    expect(currentCandidateHint(cycleCandidateSet(set, 1))).toBe(
-      "may not match the length",
-    );
+    expect(currentCandidateHint(set)).toEqual({ rhymeWord: "door" });
+    expect(currentCandidateHint(cycleCandidateSet(set, 1))).toEqual({
+      length: "long",
+    });
   });
 
   it("dismiss clears to EMPTY_CANDIDATE_SET", () => {
@@ -2379,10 +2438,104 @@ describe("isModifierOnlyKey", () => {
     expect(isModifierOnlyKey("Meta")).toBe(true);
   });
 
+  // S8 (M1 leftover, R5 review): CapsLock fires its own keydown too, and
+  // like the other bare modifiers must not fall through to
+  // dismissSuggestion() in LyricsTab's onKeyDown.
+  it("is true for CapsLock", () => {
+    expect(isModifierOnlyKey("CapsLock")).toBe(true);
+  });
+
   it("is false for ordinary keys", () => {
     expect(isModifierOnlyKey("]")).toBe(false);
     expect(isModifierOnlyKey("a")).toBe(false);
     expect(isModifierOnlyKey("Tab")).toBe(false);
+  });
+});
+
+// S8 (M1 leftover, R5 review): the pure decision LyricsTab's onKeyDown
+// delegates to — bare modifiers (including CapsLock) are ignored, Tab
+// accepts only when there's a suggestion, a real cycle (2+ candidates)
+// swallows the key, and a no-op cycle attempt (single candidate/next_word)
+// is also ignored rather than falling through to a dismiss.
+describe("keydownAction", () => {
+  const bracketRight = {
+    key: "]",
+    code: "BracketRight",
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+  };
+
+  it("ignores a bare modifier keydown, including CapsLock", () => {
+    const base = {
+      code: "",
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+    };
+    expect(
+      keydownAction(
+        { ...base, key: "Alt" },
+        { hasSuggestion: true, cycled: false },
+      ),
+    ).toBe("ignore");
+    expect(
+      keydownAction(
+        { ...base, key: "CapsLock" },
+        { hasSuggestion: true, cycled: false },
+      ),
+    ).toBe("ignore");
+  });
+
+  it("accepts on Tab only when there's a suggestion", () => {
+    const tab = {
+      key: "Tab",
+      code: "Tab",
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+    };
+    expect(keydownAction(tab, { hasSuggestion: true, cycled: false })).toBe(
+      "accept",
+    );
+    expect(keydownAction(tab, { hasSuggestion: false, cycled: false })).toBe(
+      "ignore",
+    );
+  });
+
+  it("cycles (and swallows the key) when a real cycle happened (2+ candidates)", () => {
+    expect(
+      keydownAction(bracketRight, { hasSuggestion: true, cycled: true }),
+    ).toBe("cycle");
+  });
+
+  // The bug this fixes: a single-candidate (or next_word) Alt+] used to
+  // fall through to dismissSuggestion() and reject a real suggestion with
+  // no character typed on Windows/Linux.
+  it("ignores (does not dismiss) a no-op cycle attempt — single candidate or next_word", () => {
+    expect(
+      keydownAction(bracketRight, { hasSuggestion: true, cycled: false }),
+    ).toBe("ignore");
+    expect(
+      keydownAction(bracketRight, { hasSuggestion: false, cycled: false }),
+    ).toBe("ignore");
+  });
+
+  it("dismisses on any other key", () => {
+    const other = {
+      key: "a",
+      code: "KeyA",
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+    };
+    expect(keydownAction(other, { hasSuggestion: true, cycled: false })).toBe(
+      "dismiss",
+    );
   });
 });
 
@@ -2506,11 +2659,11 @@ describe("candidateAnnouncement", () => {
       index: 1,
       total: 3,
       text: "I made my way back home",
-      fitHint: "may not fit the line",
+      fitHint: { rhymeWord: "door", length: "long" },
       isMac: true,
     });
     expect(msg).toBe(
-      "Suggestion 2 of 3: I made my way back home. May not fit the line. Option+] for the next suggestion.",
+      "Suggestion 2 of 3: I made my way back home. May not rhyme with “door” and may be too long. Option+] for the next suggestion.",
     );
   });
 
@@ -2519,10 +2672,12 @@ describe("candidateAnnouncement", () => {
       index: 0,
       total: 1,
       text: "I made my way back home",
-      fitHint: "may not rhyme",
+      fitHint: { rhymeWord: "door" },
       isMac: false,
     });
-    expect(msg).toBe("Suggestion: I made my way back home. May not rhyme.");
+    expect(msg).toBe(
+      "Suggestion: I made my way back home. May not rhyme with “door”.",
+    );
   });
 
   // R5 review nit: never a double period when the text itself already ends
@@ -2556,12 +2711,38 @@ describe("candidateAnnouncement", () => {
 });
 
 describe("rankLineCandidates", () => {
+  // M2 (R5 review): the decisions path returns plain-text lines, never
+  // JSON, once ai.ts stops leaking the structured "candidates"/"endWord"
+  // instruction to its plain-text generator — rankLineCandidates must
+  // accept that output exactly like any other candidate list (3-4 plain
+  // lines survive unchanged, not sanitized down to "{" or a JSON fragment).
+  it("accepts a decisions-path result of 3-4 plain-text lines unchanged (M2)", () => {
+    const result = rankLineCandidates(
+      [
+        "I made my way and chose to roam",
+        "I walk these streets alone",
+        "Nothing left but a feeling known",
+        "I carry a heavy stone",
+      ],
+      {
+        mode: "next_line",
+        lyrics: "",
+        target: { lang: "en", rhymeWith: "home" },
+      },
+    );
+    expect(result.candidates.length).toBeGreaterThan(0);
+    for (const c of result.candidates) {
+      expect(c.text.startsWith("{")).toBe(false);
+      expect(c.text).not.toContain('"candidates"');
+    }
+  });
+
   it("ranks perfect > slant > none, drops failures, and caps at 3 (English)", () => {
     const result = rankLineCandidates(
       [
         "I turned away into the light", // none (light/home)
         "I walk these streets alone", // slant (alone/home)
-        "I made my way back home", // perfect (home/home)
+        "I made my way and chose to roam", // perfect (roam/home) -- not identical, see M5
         "Nothing left but a feeling known", // slant (known/home)
         "I carry a heavy stone", // slant (stone/home) -- capped out
       ],
@@ -2574,7 +2755,7 @@ describe("rankLineCandidates", () => {
 
     expect(result.fitHint).toBeNull();
     expect(result.candidates.map((c) => c.text)).toEqual([
-      "I made my way back home",
+      "I made my way and chose to roam",
       "I walk these streets alone",
       "Nothing left but a feeling known",
     ]);
@@ -2585,12 +2766,18 @@ describe("rankLineCandidates", () => {
     ]);
   });
 
-  it("ranks perfect > slant for Hebrew too, re-ordering across tiers", () => {
+  // M5 (R5 review): align with #131's Hebrew rhyme rule — a last-letter-only
+  // slant no longer passes for Hebrew (only "perfect" does), and a candidate
+  // ending in the rhyme target word itself (a rime identique) never counts
+  // as rhyming, in EN or HE. Both "אני הולך הביתה" (slant) and "הלילה הזה הוא
+  // לילה" (identical to the target) used to pass/rank here and no longer do.
+  it("ranks perfect (shared-suffix) rhymes for Hebrew, excluding a now-stricter slant and a rime identique", () => {
     const result = rankLineCandidates(
       [
-        "אני אומר תפילה", // perfect (תפילה/לילה)
-        "אני הולך הביתה", // slant (הביתה/לילה)
-        "הלילה הזה הוא לילה", // perfect (לילה/לילה)
+        "אני אומר תפילה", // perfect (תפילה/לילה, shared -לה suffix)
+        "אני הולך הביתה", // was "slant" -- no longer passes for Hebrew (M5)
+        "הלילה הזה הוא לילה", // rime identique (לילה/לילה) -- never passes (M5)
+        "אני כותב מילה", // perfect (מילה/לילה, shared -לה suffix)
         "אני אומר שלום", // none (שלום/לילה) -- dropped
       ],
       {
@@ -2603,13 +2790,11 @@ describe("rankLineCandidates", () => {
     expect(result.fitHint).toBeNull();
     expect(result.candidates.map((c) => c.text)).toEqual([
       "אני אומר תפילה",
-      "הלילה הזה הוא לילה",
-      "אני הולך הביתה",
+      "אני כותב מילה",
     ]);
     expect(result.candidates.map((c) => c.rhyme)).toEqual([
       "perfect",
       "perfect",
-      "slant",
     ]);
   });
 
@@ -2630,12 +2815,16 @@ describe("rankLineCandidates", () => {
     expect(result.candidates).toHaveLength(3);
     expect(result.candidates[0].text).toBe("Nothing stays the same at night");
     expect(result.candidates[0].rhyme).toBe("none");
-    expect(result.fitHint).toBe("may not fit the line");
+    expect(result.fitHint).toEqual({ rhymeWord: "home", length: "long" });
     // Every one of the three also missed both rhyme and length here, so
     // they all share the same hint — the mixed-hints case right below
     // covers candidates that each fail for a DIFFERENT reason.
     expect(
-      result.candidates.every((c) => c.fitHint === "may not fit the line"),
+      result.candidates.every((c) =>
+        c.fitHint && "rhymeWord" in c.fitHint && "length" in c.fitHint
+          ? c.fitHint.rhymeWord === "home" && c.fitHint.length === "long"
+          : false,
+      ),
     ).toBe(true);
     expect(result.candidates.every((c) => c.passes === false)).toBe(true);
   });
@@ -2660,13 +2849,13 @@ describe("rankLineCandidates", () => {
       "I wandered off into the dark",
     ]);
     expect(result.candidates.map((c) => c.fitHint)).toEqual([
-      "may not match the length",
-      "may not rhyme",
-      "may not fit the line",
+      { length: "long" },
+      { rhymeWord: "home" },
+      { rhymeWord: "home", length: "long" },
     ]);
     // The top-level fitHint mirrors the BEST candidate's, for callers that
     // only care about candidates[0] (e.g. the eval runner).
-    expect(result.fitHint).toBe("may not match the length");
+    expect(result.fitHint).toEqual({ length: "long" });
   });
 
   it("flags fitHint 'may not rhyme' when only the rhyme target is missed (length ok / unset)", () => {
@@ -2676,7 +2865,7 @@ describe("rankLineCandidates", () => {
       target: { lang: "en", rhymeWith: "home" },
     });
 
-    expect(result.fitHint).toBe("may not rhyme");
+    expect(result.fitHint).toEqual({ rhymeWord: "home" });
   });
 
   it("flags fitHint 'may not match the length' when only the syllable target is missed and no rhyme was asked (e.g. alternative)", () => {
@@ -2686,7 +2875,7 @@ describe("rankLineCandidates", () => {
       target: { lang: "en", syllables: [6, 6] },
     });
 
-    expect(result.fitHint).toBe("may not match the length");
+    expect(result.fitHint).toEqual({ length: "long" });
   });
 
   it("flags fitHint 'may not rhyme' for Hebrew too when only the rhyme target is missed", () => {
@@ -2696,7 +2885,7 @@ describe("rankLineCandidates", () => {
       target: { lang: "he", rhymeWith: "לילה" },
     });
 
-    expect(result.fitHint).toBe("may not rhyme");
+    expect(result.fitHint).toEqual({ rhymeWord: "לילה" });
   });
 
   it("dedupes candidates that differ only in case or whitespace", () => {
@@ -2718,6 +2907,29 @@ describe("rankLineCandidates", () => {
       mode: "alternative",
       lyrics: "",
       target: { lang: "en" },
+    });
+    expect(result.candidates).toHaveLength(1);
+  });
+
+  // S2 (R5 review): a second punctuation/case probe with a multi-word line,
+  // since "Alone."/"alone"/"ALONE!" above is only one word.
+  it("dedupes 'Hold on.' / 'hold on!' (multi-word, trailing punctuation + case)", () => {
+    const result = rankLineCandidates(["Hold on.", "hold on!"], {
+      mode: "alternative",
+      lyrics: "",
+      target: { lang: "en" },
+    });
+    expect(result.candidates).toHaveLength(1);
+  });
+
+  // S2 (R5 review): the same punctuation-insensitive dedupe for Hebrew —
+  // DEDUPE_PUNCTUATION_RE is \p{P}, which strips a trailing period (Po)
+  // the same way it strips English punctuation.
+  it("dedupes a Hebrew line with and without a trailing period", () => {
+    const result = rankLineCandidates(["אני הולך לאט.", "אני הולך לאט"], {
+      mode: "alternative",
+      lyrics: "",
+      target: { lang: "he" },
     });
     expect(result.candidates).toHaveLength(1);
   });
@@ -2816,12 +3028,16 @@ describe("rankLineCandidates", () => {
     });
 
     it("a plain word-boundary join (no mid-word glue) still scores the joined line", () => {
+      // M5 (R5 review): the rhyme target is "dome", not "home" — a candidate
+      // ending in the target word itself (a rime identique) never counts as
+      // rhyming, so this has to be a genuinely different word to test the
+      // join itself rather than that guard.
       const result = rankLineCandidates(["home"], {
         mode: "completion",
         textBeforeCursor: "I walked",
         textAfterCursor: "",
         lyrics: "",
-        target: { lang: "en", rhymeWith: "home" },
+        target: { lang: "en", rhymeWith: "dome" },
       });
       expect(result.candidates[0].rhyme).toBe("perfect");
     });
@@ -2904,12 +3120,14 @@ describe("rankLineCandidates", () => {
     });
 
     it("word boundary, nothing after the cursor: unchanged regression case", () => {
+      // M5 (R5 review): "dome", not "home" — a candidate ending in the
+      // rhyme target word itself must not count as rhyming.
       const result = rankLineCandidates(["home"], {
         mode: "completion",
         textBeforeCursor: "I walked",
         textAfterCursor: "",
         lyrics: "",
-        target: { lang: "en", rhymeWith: "home", syllables: [2, 4] },
+        target: { lang: "en", rhymeWith: "dome", syllables: [2, 4] },
       });
       expect(result.candidates[0].rhyme).toBe("perfect");
       // "I walked" + "home" joins as "I walked home" (3 syllables) —
@@ -2943,9 +3161,8 @@ describe("rankLineCandidates", () => {
       );
       expect(result.candidates.length).toBeGreaterThan(0);
       for (const c of result.candidates) {
-        expect(c.fitHint).not.toBe("may not rhyme");
-        expect(c.fitHint).not.toBe("may not fit the line");
-        expect(c.fitHint).toBe("may not match the length");
+        expect(c.fitHint?.rhymeWord).toBeUndefined();
+        expect(c.fitHint).toEqual({ length: "long" });
       }
     });
   });
@@ -2969,7 +3186,7 @@ describe("rankLineCandidates", () => {
         target: { lang: "en", rhymeWith: "phone" },
       });
       expect(result.candidates[0].rhyme).toBe("none");
-      expect(result.candidates[0].fitHint).toBe("may not rhyme");
+      expect(result.candidates[0].fitHint).toEqual({ rhymeWord: "phone" });
     });
   });
 
@@ -2999,34 +3216,128 @@ describe("rankLineCandidates", () => {
   });
 });
 
-describe("lineFitHint", () => {
-  it("returns 'may not rhyme' when only the rhyme target is missed", () => {
+// S7 (R5 review): the structured hint plus its pure plain-text formatter —
+// long vs short, naming the target word, and combining both sensibly.
+describe("computeLineFitHint", () => {
+  it("rhyme-only: sets rhymeWord, no length", () => {
     expect(
-      lineFitHint({ rhymeOk: false, syllableOk: true, hasRhymeTarget: true }),
-    ).toBe("may not rhyme");
+      computeLineFitHint({
+        rhymeOk: false,
+        syllableOk: true,
+        rhymeWith: "door",
+        syllables: 6,
+        syllableTarget: [5, 7],
+      }),
+    ).toEqual({ rhymeWord: "door" });
   });
 
-  it("returns 'may not match the length' when only length is missed (rhyme ok, or not asked)", () => {
+  it("long-only: sets length 'long', no rhymeWord (rhyme ok or not asked)", () => {
     expect(
-      lineFitHint({ rhymeOk: true, syllableOk: false, hasRhymeTarget: true }),
-    ).toBe("may not match the length");
-    expect(
-      lineFitHint({
-        rhymeOk: false,
+      computeLineFitHint({
+        rhymeOk: true,
         syllableOk: false,
-        hasRhymeTarget: false,
+        rhymeWith: "door",
+        syllables: 9,
+        syllableTarget: [5, 7],
       }),
-    ).toBe("may not match the length");
+    ).toEqual({ length: "long" });
+    // alternative: no rhyme target at all — never a rhymeWord.
+    expect(
+      computeLineFitHint({
+        rhymeOk: true,
+        syllableOk: false,
+        syllables: 9,
+        syllableTarget: [5, 7],
+      }),
+    ).toEqual({ length: "long" });
   });
 
-  it("returns 'may not fit the line' when both are missed", () => {
+  it("short-only: sets length 'short'", () => {
     expect(
-      lineFitHint({
+      computeLineFitHint({
+        rhymeOk: true,
+        syllableOk: false,
+        syllables: 3,
+        syllableTarget: [5, 7],
+      }),
+    ).toEqual({ length: "short" });
+  });
+
+  it("both, long: rhymeWord and length 'long' together", () => {
+    expect(
+      computeLineFitHint({
         rhymeOk: false,
         syllableOk: false,
-        hasRhymeTarget: true,
+        rhymeWith: "door",
+        syllables: 9,
+        syllableTarget: [5, 7],
       }),
-    ).toBe("may not fit the line");
+    ).toEqual({ rhymeWord: "door", length: "long" });
+  });
+
+  it("both, short: rhymeWord and length 'short' together", () => {
+    expect(
+      computeLineFitHint({
+        rhymeOk: false,
+        syllableOk: false,
+        rhymeWith: "door",
+        syllables: 3,
+        syllableTarget: [5, 7],
+      }),
+    ).toEqual({ rhymeWord: "door", length: "short" });
+  });
+
+  it("alternative mode (no rhyme target): never sets rhymeWord even when rhymeOk is false", () => {
+    // Can't actually happen (rhymeOk is vacuously true with no target), but
+    // the hint must still never name a rhyme word that wasn't given.
+    expect(
+      computeLineFitHint({
+        rhymeOk: false,
+        syllableOk: false,
+        syllables: 9,
+        syllableTarget: [5, 7],
+      }),
+    ).toEqual({ length: "long" });
+  });
+
+  it("returns null when nothing was actually missed", () => {
+    expect(
+      computeLineFitHint({
+        rhymeOk: true,
+        syllableOk: true,
+        rhymeWith: "door",
+        syllables: 6,
+        syllableTarget: [5, 7],
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("formatFitHint", () => {
+  it("formats rhyme-only with the target word in curly quotes", () => {
+    expect(formatFitHint({ rhymeWord: "door" })).toBe(
+      "may not rhyme with “door”",
+    );
+  });
+
+  it("formats long/short on their own", () => {
+    expect(formatFitHint({ length: "long" })).toBe("may be too long");
+    expect(formatFitHint({ length: "short" })).toBe("may be too short");
+  });
+
+  it("combines rhyme and length into one sentence", () => {
+    expect(formatFitHint({ rhymeWord: "door", length: "long" })).toBe(
+      "may not rhyme with “door” and may be too long",
+    );
+    expect(formatFitHint({ rhymeWord: "door", length: "short" })).toBe(
+      "may not rhyme with “door” and may be too short",
+    );
+  });
+
+  it("a Hebrew target word produces a plain string with no <bdi> markup (the overlay adds that itself)", () => {
+    const out = formatFitHint({ rhymeWord: "לילה" });
+    expect(out).toBe("may not rhyme with “לילה”");
+    expect(out).not.toContain("<bdi>");
   });
 });
 

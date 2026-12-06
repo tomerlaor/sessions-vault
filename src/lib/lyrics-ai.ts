@@ -7,6 +7,7 @@ import {
   nextLineTargets,
   rhymes,
   type ProsodyLang,
+  type RhymeResult,
 } from "./prosody";
 import {
   CURSOR_MARKER,
@@ -1066,6 +1067,18 @@ export function sanitizeSuggestion(
   return text;
 }
 
+// M4 (R5 review, owner decision): completion stays on the legacy streaming
+// path (see LyricsAiOverlay.tsx and scripts/lyrics-eval/runner.ts) — the
+// structured multi-candidate call made completion ~2.5x slower (TTFT) for
+// no measurable pass-rate gain. Only these two modes ask for several
+// candidates in one structured call; next_word has its own, unrelated
+// multi-option flow (buildNextWordOptionsPrompt) and is never passed here.
+export function usesLineCandidates(
+  mode: LyricSuggestionMode,
+): mode is "next_line" | "alternative" {
+  return mode === "next_line" || mode === "alternative";
+}
+
 export interface CandidateTarget {
   lang: ProsodyLang;
   syllables?: [number, number];
@@ -1127,28 +1140,61 @@ export interface RankedLineCandidate {
   fitHint: LineFitHint | null;
 }
 
-// The three honest hints for a kept-but-failing fallback candidate (see
-// RankLineCandidatesResult.fitHint below) — named by which target it
-// actually missed, not a one-size-fits-all "may not rhyme" that's wrong
+// The structured shape for a kept-but-failing fallback candidate's hint
+// (see RankLineCandidatesResult.fitHint below) — named by which target it
+// actually missed, so the UI can say e.g. "may not rhyme with “phone” and
+// may be too long" instead of a one-size-fits-all sentence that's wrong
 // whenever the failure was really about length (or there was no rhyme
-// target to miss in the first place, e.g. `alternative`).
-export type LineFitHint =
-  "may not rhyme" | "may not match the length" | "may not fit the line";
+// target to miss in the first place, e.g. `alternative`). Both fields are
+// optional and independent: either, both, or (never reached via
+// computeLineFitHint) neither can be set.
+export interface LineFitHint {
+  // The rhyme target this candidate missed — set only when a rhyme was
+  // actually asked for and this candidate didn't satisfy it.
+  rhymeWord?: string;
+  // Which way the syllable count missed — set only when the length target
+  // was actually missed.
+  length?: "long" | "short";
+}
 
-// Maps a failing candidate's actual rhyme/length outcome to the hint text —
+// Derives a failing candidate's hint from its actual rhyme/length outcome —
 // only meaningful to call when the candidate didn't pass (rhymeOk &&
 // syllableOk is false); callers that already know a candidate passed should
-// use fitHint: null instead of calling this.
-export function lineFitHint(opts: {
+// use fitHint: null instead of calling this. Returns null if, somehow,
+// neither target was actually missed.
+export function computeLineFitHint(opts: {
   rhymeOk: boolean;
   syllableOk: boolean;
-  hasRhymeTarget: boolean;
-}): LineFitHint {
-  const rhymeMissed = opts.hasRhymeTarget && !opts.rhymeOk;
+  // The rhyme target word, if one was given — undefined (e.g. `alternative`)
+  // means rhyme can never be "missed", regardless of rhymeOk.
+  rhymeWith?: string;
+  syllables: number;
+  syllableTarget?: [number, number];
+}): LineFitHint | null {
+  const rhymeMissed = !!opts.rhymeWith && !opts.rhymeOk;
   const lengthMissed = !opts.syllableOk;
-  if (rhymeMissed && !lengthMissed) return "may not rhyme";
-  if (lengthMissed && !rhymeMissed) return "may not match the length";
-  return "may not fit the line";
+  if (!rhymeMissed && !lengthMissed) return null;
+  const hint: LineFitHint = {};
+  if (rhymeMissed) hint.rhymeWord = opts.rhymeWith;
+  if (lengthMissed && opts.syllableTarget) {
+    hint.length = opts.syllables < opts.syllableTarget[0] ? "short" : "long";
+  }
+  return hint;
+}
+
+// The one plain-text rendering of a LineFitHint, shared by the aria-live
+// announcement (candidateAnnouncement below) and anywhere else that needs
+// the hint as a string rather than its structured word/direction. The
+// overlay's VISIBLE badge renders the same wording itself (so it can wrap
+// `rhymeWord` in a <bdi> for RTL safety) rather than calling this — see
+// LyricsAiOverlay.tsx.
+export function formatFitHint(hint: LineFitHint): string {
+  const rhymePart = hint.rhymeWord
+    ? `may not rhyme with “${hint.rhymeWord}”`
+    : null;
+  const lengthPart = hint.length ? `may be too ${hint.length}` : null;
+  if (rhymePart && lengthPart) return `${rhymePart} and ${lengthPart}`;
+  return rhymePart ?? lengthPart ?? "";
 }
 
 export interface RankLineCandidatesResult {
@@ -1322,11 +1368,21 @@ export function rankLineCandidates(
     } else if (leavesDanglingFragment) {
       rhyme = "none";
       rhymeOk = !opts.target.rhymeWith;
+    } else if (
+      opts.target.rhymeWith &&
+      isIdenticalRhymeWord(endWord, opts.target.rhymeWith)
+    ) {
+      // M5 (R5 review): a line ending in the rhyme target word itself is a
+      // rime identique, not a rhyme — rhymes() would otherwise call it
+      // "perfect" by construction (identical letters -> identical key).
+      rhyme = "none";
+      rhymeOk = false;
     } else {
       rhyme = opts.target.rhymeWith
         ? rhymes(endWord, opts.target.rhymeWith, opts.target.lang)
         : "none";
-      rhymeOk = !opts.target.rhymeWith || rhyme !== "none";
+      rhymeOk =
+        !opts.target.rhymeWith || rhymeAccepted(rhyme, opts.target.lang);
     }
 
     return {
@@ -1363,10 +1419,12 @@ export function rankLineCandidates(
     rhyme: c.rhyme,
     syllables: c.syllables,
     passes: c.passes,
-    fitHint: lineFitHint({
+    fitHint: computeLineFitHint({
       rhymeOk: c.rhymeOk,
       syllableOk: c.syllableOk,
-      hasRhymeTarget: !!opts.target.rhymeWith,
+      rhymeWith: opts.target.rhymeWith,
+      syllables: c.syllables,
+      syllableTarget: opts.target.syllables,
     }),
   }));
   return { candidates: kept, fitHint: kept[0]?.fitHint ?? null };
@@ -1450,7 +1508,8 @@ export function candidateAnnouncement(opts: {
   let out = canCycle
     ? `Suggestion ${opts.index + 1} of ${opts.total}: ${opts.text}`
     : `Suggestion: ${opts.text}`;
-  if (opts.fitHint) out += `. ${capitalize(opts.fitHint)}.`;
+  const hintText = opts.fitHint ? formatFitHint(opts.fitHint) : "";
+  if (hintText) out += `. ${capitalize(hintText)}.`;
   if (canCycle && (opts.includeShortcut ?? true)) {
     // A period must separate the suggestion/hint from the shortcut
     // sentence ("... cold. Alt+] for the next suggestion."), but never a
@@ -1551,7 +1610,10 @@ export function isModifierOnlyKey(key: string): boolean {
     key === "AltGraph" ||
     key === "Shift" ||
     key === "Control" ||
-    key === "Meta"
+    key === "Meta" ||
+    // S8 (R5 review leftover): CapsLock fires its own keydown too, and like
+    // the other bare modifiers must not fall through to dismissSuggestion().
+    key === "CapsLock"
   );
 }
 
@@ -1577,6 +1639,35 @@ export function lyricsCycleDirection(e: {
   if (e.code === "BracketRight") return 1;
   if (e.code === "BracketLeft") return -1;
   return 0;
+}
+
+// S8 (M1 leftover, R5 review): what LyricsTab's onKeyDown should do, once a
+// bare modifier is ruled out. Pure so the branching that used to live
+// inline in the handler is unit-testable without a DOM. `cycled` is the
+// REAL outcome of attempting the cycle (overlayRef.current.cycleNext/
+// PrevCandidate()) — false for a single candidate or next_word, where the
+// Alt+] keydown must be a no-op rather than a dismiss: on Mac, Option+]
+// types a typographic quote the writer still needs delivered to the
+// textarea, and on Windows/Linux, bare Alt+] normally inserts nothing, so
+// dismissing a real suggestion just because cycling had nothing to do
+// surprises the writer with no character typed either.
+export type LyricsKeydownOutcome = "ignore" | "accept" | "cycle" | "dismiss";
+
+export function keydownAction(
+  e: {
+    key: string;
+    code: string;
+    altKey: boolean;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+  },
+  ctx: { hasSuggestion: boolean; cycled: boolean },
+): LyricsKeydownOutcome {
+  if (isModifierOnlyKey(e.key)) return "ignore";
+  if (e.key === "Tab") return ctx.hasSuggestion ? "accept" : "ignore";
+  if (lyricsCycleDirection(e) !== 0) return ctx.cycled ? "cycle" : "ignore";
+  return "dismiss";
 }
 
 // Next word wins right after a finished word (cursor follows whitespace), or
@@ -1748,6 +1839,41 @@ export function normalizeNextWordOptions(
 // only and, for the common ה/ת suffixes, too loose to badge (e.g. הדלת/
 // פרידות share nothing but a final ת). The eval checker still scores that
 // slant as a pass — the badge is intentionally stricter than the scorer.
+// Shared by verifyNextWordRhymes AND rankLineCandidates (M5, R5 review) —
+// a single place deciding what counts as "rhymes enough to show/pass",
+// so the badge and the candidate validator/ranker can never drift apart.
+export function rhymeAccepted(result: RhymeResult, lang: ProsodyLang): boolean {
+  return lang === "he" ? result === "perfect" : result !== "none";
+}
+
+// Niqqud/cantillation (vowel points, dagesh, sheva, etc): U+0591-U+05C7 —
+// mirrors lyrics-sanitize.ts's NIQQUD_RE so a pointed and unpointed spelling
+// of the same word still compare equal.
+const RHYME_WORD_NIQQUD_RE = /[֑-ׇ]/gu;
+// Everything that isn't a letter or digit, Unicode-aware — broader than
+// stripTrailingPunct (which only trims from the end) because a wrapping
+// quote or a leading/trailing geresh must not make an otherwise-identical
+// word compare as different.
+const RHYME_WORD_NON_ALNUM_RE = /[^\p{L}\p{N}]+/gu;
+
+function normalizeRhymeWord(word: string): string {
+  return word
+    .normalize("NFKC")
+    .replace(RHYME_WORD_NIQQUD_RE, "")
+    .replace(RHYME_WORD_NON_ALNUM_RE, "")
+    .toLowerCase();
+}
+
+// M5 (R5 review): a candidate/option whose end word IS the rhyme target
+// word — a rime identique — must not count as rhyming, in EN and HE alike.
+// rhymes() returns "perfect" for identical words (identical letters produce
+// an identical rhyme key), so callers must guard against this themselves
+// before trusting that result as a real rhyme.
+export function isIdenticalRhymeWord(a: string, b: string): boolean {
+  const na = normalizeRhymeWord(a);
+  return na.length > 0 && na === normalizeRhymeWord(b);
+}
+
 // An option verifies if its last word rhymes with target.word or, when
 // present, target.altWord at the required strength for the language. If
 // there is no rhyme target at all (impliedRhymeTarget returned undefined),
@@ -1770,9 +1896,8 @@ export function verifyNextWordRhymes(
     if (o.kind !== "rhyme") return o;
     const word = target ? stripTrailingPunct(lastWord(o.text)) : "";
     const matches = (candidate: string) => {
-      if (!word) return false;
-      const result = rhymes(word, candidate, lang);
-      return hebrew ? result === "perfect" : result !== "none";
+      if (!word || isIdenticalRhymeWord(word, candidate)) return false;
+      return rhymeAccepted(rhymes(word, candidate, lang), lang);
     };
     const verified =
       !!target &&
