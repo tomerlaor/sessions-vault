@@ -49,6 +49,7 @@ import {
   rankLineCandidates,
   sanitizePopupSuggestions,
   singleCandidateSet,
+  usesLineCandidates,
   verifyNextWordRhymes,
 } from "../../../lib/lyrics-ai";
 import { smartJoinCompletion } from "../../../lib/lyrics-join";
@@ -58,7 +59,6 @@ import {
   trimRepeatedTail,
 } from "../../../lib/lyrics-sanitize";
 import {
-  COMPLETION_CANDIDATES_TIMEOUT_MS,
   LruCache,
   createDebouncer,
   shouldRunRequest,
@@ -592,38 +592,29 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               }, 6000);
             }
           }
-        } else if (mode !== "next_word") {
-          // R5: completion/next_line/alternative now ask for several
-          // candidates in one structured call (ai.ts's
-          // generateLyricsLineCandidates) instead of one streamed line,
-          // then validate/rank/dedupe locally (lyrics-ai.ts's
-          // rankLineCandidates). `runStreamingFallback` below is the
-          // pre-R5 single-line streaming path, kept ONLY for completion:
-          // it's the one mode where time-to-first-token is user-visible
-          // while typing, so a failed/empty structured call falls back to
-          // it rather than leaving the writer with nothing. next_line and
-          // alternative have no such fallback — they're triggered on a
-          // deliberate action (finishing a line / selecting text), not on
-          // every keystroke, so a plain error is the right outcome.
-          // R5 review nit: matches exactly what buildLyricsCandidatesPrompt
-          // itself uses to pick the language (detectHebrewContext falls
-          // back to songContext/title on an empty draft) — isHebrew(draft
-          // || currentLine) could disagree with the prompt actually sent,
-          // leaving the span's lang/promptId wrong for an empty Hebrew draft.
+        } else if (mode === "completion") {
+          // M4 (R5 review, owner decision): completion keeps the ORIGINAL
+          // streaming path — see /workspace/evals-1202-r5/review-pr141.md
+          // §3 Q1. The structured multi-candidate call made completion
+          // ~2.5x slower (TTFT) for no measurable pass-rate gain, so only
+          // next_line/alternative (below) use it. No "1/3" indicator, no
+          // fit hint, no structured call — candidateSet is always a
+          // single-entry set here. rankLineCandidates' completion handling
+          // (prefix echo, afterCursor trim, joined-line scoring) stays for
+          // a future lazy-alternates follow-up; it's unused by this path.
           const hebrew = detectHebrewContext(baseInput);
           const { store, salt } = await getActiveTraceStore();
-          const allow = chorusMirrorLine(
-            draft,
-            selectionStart,
-            mode === "next_line",
-          );
+          const allow = chorusMirrorLine(draft, selectionStart, false);
 
-          const runStreamingFallback = async () => {
-            setStatus("loading");
-            const { system, prompt } = buildLyricsSuggestionPrompt({
-              ...baseInput,
-              mode: "completion",
-            });
+          setGhostText("");
+          setCurrentSuggestion(null);
+          setCandidateSet(EMPTY_CANDIDATE_SET);
+          setStatus("loading");
+          const { system, prompt } = buildLyricsSuggestionPrompt({
+            ...baseInput,
+            mode: "completion",
+          });
+          try {
             const result = await traced(
               {
                 feature: "lyrics",
@@ -707,7 +698,34 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               setCurrentSuggestion(null);
               setStatus("idle");
             }
-          };
+          } catch (err) {
+            if (isCurrent()) {
+              setGhostText("");
+              setErrorMsg(
+                err instanceof Error ? err.message : "AI request failed",
+              );
+              setStatus("error");
+              setTimeout(() => {
+                setStatus("idle");
+                setErrorMsg(null);
+              }, 6000);
+            }
+          }
+        } else if (usesLineCandidates(mode)) {
+          // next_line/alternative: one structured call (ai.ts's
+          // generateLyricsLineCandidates) asking for several candidates at
+          // once, then validate/rank/dedupe locally (lyrics-ai.ts's
+          // rankLineCandidates). No streaming fallback — unlike completion,
+          // these fire on a deliberate action (finishing a line / selecting
+          // text), not on every keystroke, so a plain error is the right
+          // outcome on failure.
+          const hebrew = detectHebrewContext(baseInput);
+          const { store, salt } = await getActiveTraceStore();
+          const allow = chorusMirrorLine(
+            draft,
+            selectionStart,
+            mode === "next_line",
+          );
 
           setGhostText("");
           setCurrentSuggestion(null);
@@ -717,6 +735,13 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             const candidateInput = { ...baseInput, mode };
             const { system, prompt } =
               buildLyricsCandidatesPrompt(candidateInput);
+            // M2 (R5 review): the decisions "generate, then decide" path's
+            // generator is a plain generateText call — it must never see
+            // the structured prompt's "return JSON in the candidates
+            // array..." instruction, or its reply sanitizes to "{" or a
+            // truncated JSON fragment. Build the plain single-line prompt
+            // pair here too so ai.ts can pick the right one per path.
+            const singleLine = buildLyricsSuggestionPrompt(candidateInput);
             const target = computeCandidateTarget(candidateInput);
             const result = await traced(
               {
@@ -737,16 +762,9 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                   cacheMode: mode,
                   system,
                   prompt,
+                  singleLine,
                   signal,
                   cache: lineCandidatesCache,
-                  // R5 review nit: completion fires on every keystroke
-                  // pause and needs to fail fast into the streaming
-                  // fallback; next_line/alternative are one-off actions
-                  // and keep the default (8s).
-                  timeoutMs:
-                    mode === "completion"
-                      ? COMPLETION_CANDIDATES_TIMEOUT_MS
-                      : undefined,
                   trace: ctx,
                 });
               },
@@ -758,10 +776,6 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               return;
             }
             if (result.status === "timeout") {
-              if (mode === "completion") {
-                await runStreamingFallback();
-                return;
-              }
               setGhostText("");
               setErrorMsg(timeoutMessage(aiConfig.provider));
               setStatus("error");
@@ -794,30 +808,14 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               return;
             }
 
-            if (mode === "completion") {
-              await runStreamingFallback();
-              return;
-            }
             setGhostText("");
             setCurrentSuggestion(null);
             setStatus("idle");
           } catch (err) {
-            if (!isCurrent()) return;
-            let finalErr: unknown = err;
-            if (mode === "completion") {
-              try {
-                await runStreamingFallback();
-                return;
-              } catch (fallbackErr) {
-                finalErr = fallbackErr;
-              }
-            }
             if (isCurrent()) {
               setGhostText("");
               setErrorMsg(
-                finalErr instanceof Error
-                  ? finalErr.message
-                  : "AI request failed",
+                err instanceof Error ? err.message : "AI request failed",
               );
               setStatus("error");
               setTimeout(() => {
@@ -1184,7 +1182,17 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               {candidateLabel && <span>{candidateLabel}</span>}
               {canCycleCandidates && <span>{cycleShortcutLabel(IS_MAC)}</span>}
               {fitHint && (
-                <span style={{ fontStyle: "italic" }}>{fitHint}</span>
+                <span style={{ fontStyle: "italic" }}>
+                  {fitHint.rhymeWord ? (
+                    <>
+                      {"may not rhyme with “"}
+                      <bdi>{fitHint.rhymeWord}</bdi>
+                      {`”${fitHint.length ? ` and may be too ${fitHint.length}` : ""}`}
+                    </>
+                  ) : (
+                    fitHint.length && `may be too ${fitHint.length}`
+                  )}
+                </span>
               )}
             </span>
             <span

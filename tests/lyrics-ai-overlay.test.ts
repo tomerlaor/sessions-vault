@@ -25,7 +25,6 @@ vi.mock("../src/lib/ai", async () => {
 });
 
 import {
-  COMPLETION_CANDIDATES_TIMEOUT_MS,
   LruCache,
   createDebouncer,
   shouldRunRequest,
@@ -556,6 +555,7 @@ describe("requestLyricsLineCandidates", () => {
       cacheMode: "next_line",
       system: "sys",
       prompt: "prompt",
+      singleLine: { system: "sys2", prompt: "prompt2" },
       cache,
     });
 
@@ -577,6 +577,7 @@ describe("requestLyricsLineCandidates", () => {
       cacheMode: "next_line",
       system: "sys",
       prompt: "prompt",
+      singleLine: { system: "sys2", prompt: "prompt2" },
       cache,
     });
     await requestLyricsLineCandidates({
@@ -584,6 +585,7 @@ describe("requestLyricsLineCandidates", () => {
       cacheMode: "next_line",
       system: "sys",
       prompt: "prompt",
+      singleLine: { system: "sys2", prompt: "prompt2" },
       cache,
     });
 
@@ -622,6 +624,7 @@ describe("requestLyricsLineCandidates", () => {
       cacheMode: "next_line",
       system: "sys",
       prompt: "prompt",
+      singleLine: { system: "sys2", prompt: "prompt2" },
       signal: controller.signal,
       cache,
     });
@@ -659,6 +662,7 @@ describe("requestLyricsLineCandidates", () => {
       cacheMode: "next_line",
       system: "sys",
       prompt: "prompt",
+      singleLine: { system: "sys2", prompt: "prompt2" },
       cache,
     });
 
@@ -669,9 +673,12 @@ describe("requestLyricsLineCandidates", () => {
     expect(capturedSignal?.aborted).toBe(true);
   });
 
-  // R5 review nit: completion needs to fail fast into the streaming
-  // fallback rather than wait the full 8s object timeout.
-  it("honors a shorter per-call timeoutMs (e.g. completion's 5s) instead of the 8s default", async () => {
+  // Generic timeoutMs passthrough (M4, R5 review: the completion-specific
+  // 5s constant this test used to reference is gone now that completion no
+  // longer goes through this request function at all — but the mechanism
+  // itself, a caller-supplied per-call timeout shorter than the 8s default,
+  // is still a real feature of requestCachedObject worth covering).
+  it("honors a shorter per-call timeoutMs than the 8s default", async () => {
     let capturedSignal: AbortSignal | undefined;
     generateLyricsLineCandidatesMock.mockImplementation(
       (
@@ -694,11 +701,12 @@ describe("requestLyricsLineCandidates", () => {
 
     const promise = requestLyricsLineCandidates({
       aiConfig: cfg,
-      cacheMode: "completion",
+      cacheMode: "next_line",
       system: "sys",
       prompt: "prompt",
+      singleLine: { system: "sys2", prompt: "prompt2" },
       cache,
-      timeoutMs: COMPLETION_CANDIDATES_TIMEOUT_MS,
+      timeoutMs: 5000,
     });
 
     await vi.advanceTimersByTimeAsync(5000);
