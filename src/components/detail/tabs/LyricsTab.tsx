@@ -17,10 +17,7 @@ import { getAIConfigWithoutKey } from "../../../db/queries/ai";
 import { clearStyleMemory } from "../../../db/queries/lyrics-ai";
 import { resolveFeatureConfig } from "../../../lib/ai";
 import { aiBadgeLabel } from "../../../lib/lyrics-privacy";
-import {
-  isModifierOnlyKey,
-  lyricsCycleDirection,
-} from "../../../lib/lyrics-ai";
+import { keydownAction, lyricsCycleDirection } from "../../../lib/lyrics-ai";
 import type { Project, AIConfig, LyricSuggestionMode } from "../../../types";
 import LyricsAiOverlay, { type LyricsAiOverlayHandle } from "./LyricsAiOverlay";
 
@@ -544,44 +541,45 @@ function LyricsTab(
               }}
               onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
               onKeyDown={(e) => {
-                // A bare modifier keydown (e.g. Option/Alt pressed just
-                // before ]) must not fall through to the dismiss branch
-                // below — otherwise the suggestion is already gone by the
-                // time the bracket key arrives.
-                if (isModifierOnlyKey(e.key)) return;
-
-                if (e.key === "Tab") {
-                  if (overlayRef.current?.hasSuggestion()) {
-                    e.preventDefault();
-                    overlayRef.current.acceptSuggestion();
-                    return;
-                  }
-                  return;
-                }
-
                 // While 2+ candidates are showing, Option+[/Option+] (which
                 // type typographic quotes on a US Mac keyboard layout) are
                 // intercepted here for cycling and can't be typed; any
                 // other key falls through to dismissSuggestion() below and
                 // then types normally.
                 const cycleDir = lyricsCycleDirection(e);
-                if (cycleDir && overlayRef.current?.hasSuggestion()) {
-                  // R5: Alt+]/Alt+[ cycle through the current suggestion's
-                  // candidates. Only swallow the key when a cycle actually
-                  // happened (2+ candidates) — otherwise the typographic
-                  // character these Option combos produce on Mac/other
-                  // layouts must still reach the textarea.
-                  const cycled =
-                    cycleDir === 1
-                      ? overlayRef.current.cycleNextCandidate()
-                      : overlayRef.current.cyclePrevCandidate();
-                  if (cycled) {
+                const cycled =
+                  cycleDir === 1
+                    ? !!overlayRef.current?.cycleNextCandidate()
+                    : cycleDir === -1
+                      ? !!overlayRef.current?.cyclePrevCandidate()
+                      : false;
+
+                const action = keydownAction(e, {
+                  hasSuggestion: !!overlayRef.current?.hasSuggestion(),
+                  cycled,
+                });
+
+                switch (action) {
+                  case "ignore":
+                    return;
+                  case "accept":
+                    e.preventDefault();
+                    overlayRef.current?.acceptSuggestion();
+                    return;
+                  case "cycle":
+                    // S8 (R5 review leftover): the cycle itself already ran
+                    // above (so the overlay has already applied the new
+                    // candidate) — only a REAL cycle (2+ candidates)
+                    // reaches this branch; a no-op attempt (single
+                    // candidate/next_word) resolves to "ignore" instead,
+                    // so it neither swallows the key nor dismisses the
+                    // suggestion.
                     e.preventDefault();
                     return;
-                  }
+                  case "dismiss":
+                    overlayRef.current?.dismissSuggestion();
+                    return;
                 }
-
-                overlayRef.current?.dismissSuggestion();
               }}
             />
           </div>
