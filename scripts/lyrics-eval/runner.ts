@@ -22,6 +22,8 @@ import {
   normalizeNextWordOptions,
   PROMPT_VERSION,
   rankLineCandidates,
+  sanitizeSuggestion,
+  usesLineCandidates,
   type LyricsSuggestionInput,
   type NextWordOption,
 } from "../../src/lib/lyrics-ai";
@@ -31,6 +33,7 @@ import { currentSection, loadEnglishDict } from "../../src/lib/prosody";
 import {
   applyCopyGuard,
   sanitizeLyricsOutput,
+  trimRepeatedTail,
 } from "../../src/lib/lyrics-sanitize";
 import {
   checkCliche,
@@ -324,7 +327,34 @@ function errorTrial(
   };
 }
 
-// R5 ("new") path for completion/next_line/alternative: one structured
+// Finds which raw (generator-order) candidate became the ranked top, by
+// replaying the same sanitize/trim steps rankLineCandidates applies before
+// scoring (S3, R5 review) — dedupe and the copy guard never change the
+// text itself, so they don't need replaying here. Ties (two raw candidates
+// that sanitize to the same text) resolve to the earliest index, matching
+// rankLineCandidates' own stable sort. Falls back to 0 if nothing matches
+// (shouldn't happen since `top` always comes from one of `rawTexts`).
+function findPickedRawIndex(
+  rawTexts: string[],
+  top: string,
+  input: LyricsSuggestionInput,
+  textAfterCursor: string,
+): number {
+  for (let i = 0; i < rawTexts.length; i++) {
+    let text = sanitizeSuggestion(rawTexts[i], {
+      mode: input.mode,
+      textBeforeCursor: input.textBeforeCursor,
+    });
+    if (input.mode === "completion" && textAfterCursor) {
+      text = trimRepeatedTail(text, textAfterCursor);
+    }
+    if (text === top) return i;
+  }
+  return 0;
+}
+
+// R5 ("new") path for next_line/alternative (M4, R5 review: completion
+// stays on the legacy streaming path — see runTrial below): one structured
 // generateLyricsLineCandidates call, sanitized/validated/ranked locally the
 // same way the app does (lyrics-ai.ts's rankLineCandidates). `checks` scores
 // the TOP-RANKED candidate only (consistent with the eval's pre-R5 behavior
@@ -341,6 +371,10 @@ async function runLineCandidatesTrial(
 ): Promise<TrialOutcome> {
   const input: LyricsSuggestionInput = { ...promptInput, mode: fixture.mode };
   const { system, prompt } = buildLyricsCandidatesPrompt(input);
+  // M2 (R5 review): the decisions path's generator must never see the
+  // structured prompt's "return JSON in the candidates array..."
+  // instruction — mirrors LyricsAiOverlay.tsx exactly.
+  const singleLine = buildLyricsSuggestionPrompt(input);
   let metrics: LyricsCallMetrics | undefined;
   const result = await generateLyricsLineCandidates(
     cfg,
@@ -350,6 +384,7 @@ async function runLineCandidatesTrial(
     (m) => {
       metrics = m;
     },
+    { singleLine },
   );
   const reasoningTokens = reasoningTokensFrom(metrics?.usage);
   const rawTexts = result.candidates.map((c) => c.text);
@@ -360,15 +395,16 @@ async function runLineCandidatesTrial(
     fixture.cursor,
     fixture.mode === "next_line",
   );
+  const textAfterCursor = promptInput.currentLine.slice(
+    promptInput.textBeforeCursor.length,
+  );
   const ranked = rankLineCandidates(rawTexts, {
     mode: fixture.mode,
     textBeforeCursor: ctx.linePrefix,
     // Mirrors the app's LyricsAiOverlay exactly, so a --candidates eval run
     // and the real app score completion candidates the same way (#125/R5
     // review blockers 1-2).
-    textAfterCursor: promptInput.currentLine.slice(
-      promptInput.textBeforeCursor.length,
-    ),
+    textAfterCursor,
     lyrics: fixture.lyrics,
     allow,
     target,
@@ -386,7 +422,31 @@ async function runLineCandidatesTrial(
     });
   }
 
-  const scored = scoreUnrankedCandidates(rawTexts, 0, fixture, ctx);
+  // S3 (R5 review): the ranked top's actual raw index, not a hard-coded 0 —
+  // report.ts labels this section by whether the run is --line-candidates
+  // (picked by the local ranker) or a plain decisions run (picked by the
+  // decisions model).
+  const pickedIndex = findPickedRawIndex(rawTexts, top, input, textAfterCursor);
+  const scored = scoreUnrankedCandidates(rawTexts, pickedIndex, fixture, ctx);
+  // S3 (R5 review): the commentary/format diagnostics #130 added for the
+  // legacy path otherwise show 0/0 (n/a) here — score the generator's own
+  // first (unranked) candidate, the closest analog to the legacy path's
+  // one raw stream output. Diagnostic only, same as the legacy path: never
+  // affects `checks`/the pass rate.
+  const firstRaw = rawTexts[0];
+  const formatRaw =
+    firstRaw !== undefined
+      ? checkFormat(firstRaw, ctx, fixture.expect)
+      : undefined;
+  const noCopyRaw =
+    firstRaw !== undefined
+      ? checkNoCopy(
+          sanitizeLyricsOutput(firstRaw, fixture.mode),
+          fixture.lyrics,
+          ctx,
+          allow,
+        )
+      : undefined;
   return {
     rawOutput: JSON.stringify(rawTexts),
     ttftMs: metrics?.ttftMs ?? null,
@@ -398,6 +458,8 @@ async function runLineCandidatesTrial(
     ranker: metrics?.ranker,
     candidates: scored?.candidates,
     pickedIndex: scored?.pickedIndex,
+    formatRaw,
+    noCopyRaw,
     checks: scoreText(top, fixture, ctx),
   };
 }
@@ -493,7 +555,10 @@ export async function runTrial(
       };
     }
 
-    if (options?.candidates) {
+    // M4 (R5 review, owner decision): completion stays on the legacy
+    // streaming path below even under --line-candidates, so a before/after
+    // run is apples-to-apples — only next_line/alternative switch.
+    if (options?.candidates && usesLineCandidates(fixture.mode)) {
       return await runLineCandidatesTrial(cfg, fixture, promptInput, ctx);
     }
 

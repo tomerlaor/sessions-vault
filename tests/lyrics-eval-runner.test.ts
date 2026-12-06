@@ -1,11 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { streamLyricsSuggestionMock, generateNextWordOptionsMock } = vi.hoisted(
-  () => ({
-    streamLyricsSuggestionMock: vi.fn(),
-    generateNextWordOptionsMock: vi.fn(),
-  }),
-);
+const {
+  streamLyricsSuggestionMock,
+  generateNextWordOptionsMock,
+  generateLyricsLineCandidatesMock,
+} = vi.hoisted(() => ({
+  streamLyricsSuggestionMock: vi.fn(),
+  generateNextWordOptionsMock: vi.fn(),
+  generateLyricsLineCandidatesMock: vi.fn(),
+}));
 
 vi.mock("../src/lib/ai", async () => {
   const actual =
@@ -14,6 +17,7 @@ vi.mock("../src/lib/ai", async () => {
     ...actual,
     streamLyricsSuggestion: streamLyricsSuggestionMock,
     generateNextWordOptions: generateNextWordOptionsMock,
+    generateLyricsLineCandidates: generateLyricsLineCandidatesMock,
   };
 });
 
@@ -43,6 +47,7 @@ function fixture(overrides: Partial<EvalFixture> = {}): EvalFixture {
 beforeEach(() => {
   streamLyricsSuggestionMock.mockReset();
   generateNextWordOptionsMock.mockReset();
+  generateLyricsLineCandidatesMock.mockReset();
 });
 
 describe("runTrial: empty-output / length-reasoning classification", () => {
@@ -248,5 +253,57 @@ describe("runTrial: normal trials still score", () => {
 
     expect(trial.error).toBeUndefined();
     expect(trial.checks.format.status).not.toBe("skip");
+  });
+});
+
+// M4 (R5 review, owner decision): completion keeps the legacy streaming
+// path even under --line-candidates, so a before/after run is
+// apples-to-apples — only next_line/alternative switch to the structured
+// multi-candidate call.
+describe("runTrial: M4 — completion stays on the legacy path under --line-candidates", () => {
+  it("completion issues exactly one stream call and zero generateLyricsLineCandidates calls", async () => {
+    streamLyricsSuggestionMock.mockImplementation(async function* (
+      _cfg: AIConfig,
+      _system: string,
+      _prompt: string,
+      _signal: AbortSignal | undefined,
+      onMetrics?: (m: unknown) => void,
+    ) {
+      onMetrics?.({ ttftMs: 5, totalMs: 20, usage: {}, finishReason: "stop" });
+      yield "away";
+    });
+
+    const trial = await runTrial(
+      cfg,
+      fixture({ mode: "completion", lyrics: "I walk ", cursor: 7 }),
+      { candidates: true },
+    );
+
+    expect(trial.error).toBeUndefined();
+    expect(streamLyricsSuggestionMock).toHaveBeenCalledTimes(1);
+    expect(generateLyricsLineCandidatesMock).not.toHaveBeenCalled();
+  });
+
+  it("next_line DOES use generateLyricsLineCandidates under --line-candidates", async () => {
+    generateLyricsLineCandidatesMock.mockImplementation(
+      async (
+        _cfg: AIConfig,
+        _system: string,
+        _prompt: string,
+        _signal: AbortSignal | undefined,
+        onMetrics?: (m: unknown) => void,
+      ) => {
+        onMetrics?.({ ttftMs: 10, totalMs: 10, usage: {} });
+        return { candidates: [{ text: "down the empty road" }] };
+      },
+    );
+
+    const trial = await runTrial(cfg, fixture({ mode: "next_line" }), {
+      candidates: true,
+    });
+
+    expect(trial.error).toBeUndefined();
+    expect(generateLyricsLineCandidatesMock).toHaveBeenCalledTimes(1);
+    expect(streamLyricsSuggestionMock).not.toHaveBeenCalled();
   });
 });

@@ -59,7 +59,7 @@ npm run ai -- eval --model anthropic/claude-haiku-5.5 --n 3 --rubric
 
 ## R5: comparing the legacy single-line path against multi-candidate
 
-`completion`/`next_line`/`alternative` can run two ways:
+`next_line`/`alternative` can run two ways:
 
 - **Legacy (default):** one streamed single line (`streamLyricsSuggestion`).
 - **`--line-candidates`** (or env `LYRICS_EVAL_LINE_CANDIDATES=1`): one
@@ -68,7 +68,14 @@ npm run ai -- eval --model anthropic/claude-haiku-5.5 --n 3 --rubric
   `rankLineCandidates`). `next_word` is unchanged either way — it already
   returned several options before R5.
 
-Both modes score **the top-ranked candidate** — the one thing a writer would
+`completion` always uses the legacy stream, with or without
+`--line-candidates` (owner decision, post-review: the structured call made
+completion ~2.5x slower for no measurable pass-rate gain — see
+`src/lib/lyrics-ai.ts`'s `usesLineCandidates`). So a `--line-candidates` run
+is: completion unchanged (1 stream call), next_line/alternative switched to
+the structured call.
+
+Both paths score **the top-ranked candidate** — the one thing a writer would
 actually see first (ghost text) or get back (legacy stream) — so format/
 syllable/rhyme/noCopy/language/cliché pass rates are directly comparable
 between a legacy run and a `--line-candidates` run of the same fixtures. The
