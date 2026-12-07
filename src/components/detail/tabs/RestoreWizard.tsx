@@ -67,9 +67,13 @@ async function resolveZipPath(backup: BackupRecord): Promise<string> {
     throw new Error("Google Drive not connected — open Settings to reconnect.");
   }
   // Rust holds and refreshes the OAuth tokens; the webview only passes clientId.
+  // A missing/zero sizeBytes (legacy row) falls back to a hard ceiling in
+  // Rust instead of downloading unbounded (#117 M2).
   return await invoke<string>("gdrive_download_backup", {
     fileId: backup.destination,
     clientId: apiCfg.clientId,
+    expectedSize:
+      backup.sizeBytes && backup.sizeBytes > 0 ? backup.sizeBytes : undefined,
   });
 }
 

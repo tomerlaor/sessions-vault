@@ -201,6 +201,13 @@ export default function CloudConsentDialog({
               <li key={item}>{item}</li>
             ))}
           </ul>
+          {provider === "openrouter" && (
+            <div
+              style={{ fontSize: 11, color: "var(--text-3)", lineHeight: 1.6 }}
+            >
+              OpenRouter may route your request to other upstream AI providers.
+            </div>
+          )}
           <div
             style={{ fontSize: 11, color: "var(--text-3)", lineHeight: 1.6 }}
           >
