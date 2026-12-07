@@ -8,7 +8,10 @@
 
 ### Bug Fixes
 
-* Existing users will be asked for AI cloud consent once more, because consent is now tied to the current provider (lyrics helper and Tab Agent).
+* Existing users will be asked for AI cloud consent once more (lyrics helper and Tab Agent): legacy timestamp-only consents are treated as stale, and consent is bound to the provider shown at consent time.
+* Bind Tab Agent cloud consent to the provider the dialog actually showed, not a provider changed elsewhere while it was open.
+* Disclose in the cloud consent dialog that OpenRouter may route requests to other upstream AI providers.
+* Cap backup restore/verify/download sizes (manifest size, per-entry size, entry count, and Drive download size) to guard against an oversized or corrupt archive; Drive restore temp files are now created private (mode 0600) instead of world-readable.
 * Rewrite the lyrics AI prompts with cursor/section context and explicit rhyme/syllable targets (R6, #79); the shared sanitizer now strips matched quote pairs only, survives the cursor marker in ad-libs/chords, sanitizes popup suggestions, and infers rhyme targets from AABB/ABAB/free-verse.
 * Fix the AABB rhyme target's last-line bias to respect couplet parity, add a position-based soft rhyme target for next_word when the scheme is still ambiguous, and add a `formatRaw` diagnostic plus a prompt-version bump (R6, #79 review follow-up).
 * Smooth streaming ghost text by live-sanitizing a leading label/numbering/quote/fence/header so it stops flashing raw formatting before the full reply lands.

@@ -14,5 +14,5 @@ ignore = [
     { id = "RUSTSEC-2026-0548", reason = "zip 2.x: not reachable — we never call extract()/ZipStreamReader, reject symlinks at restore.rs:252/262, by_name refuses encrypted entries, and lookups use central-directory names. zip 9.9 upgrade is tracked separately." },
     { id = "RUSTSEC-2026-0195", reason = "not reachable — we never use NsReader." },
     { id = "RUSTSEC-2026-0459", reason = "not reachable in practice — we only open our own app DBs, never a DB from a backup. Proper fix needs sqlx 0.9 and rustc 1.94, which are both post-beta." },
-    # RUSTSEC-2026-0194 is intentionally NOT ignored here — tracked for a separate PR.
+    { id = "RUSTSEC-2026-0194", reason = "mitigated by .attributes().with_checks(false) in parser/ableton.rs (#134); upgrade to quick-xml >= 0.41 after the beta (#136)" },
 ]

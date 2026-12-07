@@ -292,11 +292,17 @@ pub async fn restore_backup(
     .map_err(|e| e.to_string())?
 }
 
+/// `expected_size` is the backup row's `sizeBytes` (null/zero for a legacy
+/// or unknown-size row — see `backup::gdrive::download` and #117 M2).
 #[tauri::command]
-pub async fn gdrive_download_backup(file_id: String, client_id: String) -> Result<String, String> {
+pub async fn gdrive_download_backup(
+    file_id: String,
+    client_id: String,
+    expected_size: Option<u64>,
+) -> Result<String, String> {
     // Tokens stay in Rust; the webview only passes the public client ID.
     let access_token = backup::gdrive::access_token(&client_id).await?;
-    let path = backup::gdrive::download(&file_id, &access_token).await?;
+    let path = backup::gdrive::download(&file_id, &access_token, expected_size).await?;
     Ok(path.to_string_lossy().into_owned())
 }
 

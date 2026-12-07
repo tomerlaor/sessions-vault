@@ -18,6 +18,7 @@ import {
   revokeLyricsCloudConsent,
   revokeTabAgentCloudConsent,
   lyricsOverlayOnAIConfigChange,
+  resolveConsentConfirm,
   shouldStartWizardOnLocalConfigChange,
   tabAgentGreetingsOnUseLocalEvent,
   tabAgentOnAIConfigChange,
@@ -459,6 +460,41 @@ describe("gateLyricsAi wrapper equivalence", () => {
         }),
       );
     }
+  });
+});
+
+describe("resolveConsentConfirm", () => {
+  const configWith = (overrides: Partial<AIConfig>): AIConfig => ({
+    provider: "openai",
+    apiKey: "",
+    baseUrl: "",
+    model: "",
+    lyricsModel: "",
+    tabAgentModel: "",
+    ...overrides,
+  });
+
+  it("binds consent to the shown provider when it still matches the live config", () => {
+    const current = configWith({ provider: "openrouter" });
+    expect(resolveConsentConfirm("openrouter", current)).toEqual({
+      action: "confirm",
+      provider: "openrouter",
+    });
+  });
+
+  it("does not stamp the new provider when it changed to another cloud provider mid-dialog", () => {
+    const current = configWith({ provider: "anthropic" });
+    expect(resolveConsentConfirm("openrouter", current)).toEqual({
+      action: "reconsent",
+      provider: "anthropic",
+    });
+  });
+
+  it("does not stamp cloud consent when the provider became local mid-dialog", () => {
+    const current = configWith({ provider: "ollama" });
+    expect(resolveConsentConfirm("openrouter", current)).toEqual({
+      action: "use_local",
+    });
   });
 });
 
