@@ -29,8 +29,10 @@ export type AIProvider =
 
 export type AIFeature = "lyrics" | "tabAgent";
 
-// "auto" detects an OpenRouter decisions model (e.g. typesafe/jev-1.14) from
-// the catalog/known patterns; "on"/"off" force the classification either way.
+// Pre-#143 mechanism, replaced by lyricsRankingEnabled/lyricsRankingModel
+// below. No longer read by the Settings UI or migrateAIConfig's output, but
+// the type stays (and scripts/ai-cli.ts still sets it) so existing/legacy
+// configs and the CLI keep compiling.
 export type LyricsDecisionsMode = "auto" | "on" | "off";
 
 // OpenRouter only (see src/lib/openrouter.ts resolveReasoningParam). "off"
@@ -60,6 +62,14 @@ export interface AIConfig {
   lyricsGeneratorModel?: string;
   lyricsCandidateCount?: number;
   lyricsDecisionsMode?: LyricsDecisionsMode;
+  // #143 "Suggestion ranking" (Settings → AI provider → Advanced). Off by
+  // default and ignored at runtime unless RANKING_ENABLED (src/lib/
+  // ai-settings.ts) is also true — see isRankingActive in src/lib/ai.ts.
+  // lyricsRankingModel is where migrateAIConfig (src/lib/ai-migration.ts)
+  // moves a pre-#143 ranking-only model it finds in `model`/`lyricsModel`,
+  // so it's preserved but dormant rather than lost.
+  lyricsRankingEnabled?: boolean;
+  lyricsRankingModel?: string;
   // Unix ms when the user consented to sending Tab Agent data (section name,
   // chords, instruments/bars/time signature, optional style note, chat
   // history) to a cloud provider. Separate from LyricsAIConfig.cloudConsentAt

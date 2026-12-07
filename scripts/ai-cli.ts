@@ -14,6 +14,7 @@ import {
   streamLyricsSuggestion,
   testAIConnection,
 } from "../src/lib/ai";
+import { isRankingOnlyModel } from "../src/lib/openrouter-decisions";
 import {
   buildLyricsPopupPrompt,
   buildLyricsSuggestionPrompt,
@@ -72,9 +73,11 @@ decisions generators, style summary; never the Tab Agent or ping)
 Decisions models (OpenRouter only — e.g. typesafe/jev-1.14, see docs/ai-eval.md)
   A decisions model answers typed questions instead of writing text, so every
   command below generates candidates with a separate chat model and has the
-  decisions model rank them ("generate, then decide").
+  decisions model rank them ("generate, then decide"). This path is gated by
+  RANKING_ENABLED in src/lib/ai-settings.ts (off by default, #143) — flip it
+  to true locally to exercise --decisions with this CLI.
   --generator <id>         chat model that generates candidates (default anthropic/claude-haiku-4.5)
-  --candidates <k>         candidates generated per suggestion, 2-8 (default 4)
+  --candidates <k>         candidates generated per suggestion, 2-3 (default 3)
   --decisions <m>          auto (default) | on | off — force --model's classification
 
 tab options
@@ -141,7 +144,7 @@ const { values, positionals } = parseArgs({
     rubric: { type: "boolean", default: false },
     "line-candidates": { type: "boolean", default: false },
     generator: { type: "string", default: "anthropic/claude-haiku-4.5" },
-    candidates: { type: "string", default: "4" },
+    candidates: { type: "string", default: "3" },
     decisions: { type: "string", default: "auto" },
     reasoning: { type: "string", default: "off" },
     help: { type: "boolean", short: "h" },
@@ -185,18 +188,27 @@ export function buildConfig(): AIConfig {
     fail('--decisions must be "auto", "on", or "off"');
   }
   const candidates = Number(values.candidates);
-  if (!Number.isInteger(candidates) || candidates < 2 || candidates > 8) {
-    fail("--candidates must be an integer between 2 and 8");
+  if (!Number.isInteger(candidates) || candidates < 2 || candidates > 3) {
+    fail("--candidates must be an integer between 2 and 3");
   }
+  const model = values.model ?? process.env.AI_MODEL ?? "";
+  // #143: the actual ranking call sites in src/lib/ai.ts gate on
+  // lyricsRankingEnabled/lyricsRankingModel (plus RANKING_ENABLED) rather
+  // than lyricsDecisionsMode — mirror --decisions into those fields so this
+  // CLI's existing flags keep driving the pipeline once that flag is on.
+  const looksLikeRanking =
+    decisions === "on" || (decisions !== "off" && isRankingOnlyModel(model));
   return {
     provider,
     apiKey,
     baseUrl: values["base-url"] ?? "",
-    model: values.model ?? process.env.AI_MODEL ?? "",
+    model,
     lyricsGeneratorModel: values.generator,
     lyricsCandidateCount: candidates,
     lyricsDecisionsMode: decisions as LyricsDecisionsMode,
     lyricsReasoning: resolveLyricsReasoning(values.reasoning),
+    lyricsRankingEnabled: looksLikeRanking,
+    lyricsRankingModel: looksLikeRanking ? model : undefined,
   };
 }
 

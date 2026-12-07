@@ -142,6 +142,10 @@ export function isDecisionsModelId(
   return KNOWN_DECISIONS_ID_PATTERNS.some((re) => re.test(id));
 }
 
+// Same check, named for where #143's Settings UI and migration use it: a
+// model that can only rank/judge candidates, never write them.
+export const isRankingOnlyModel = isDecisionsModelId;
+
 // Applies the user's lyricsDecisionsMode override (if any) before falling
 // back to isDecisionsModelId. Shared by the app pipeline and the eval CLI so
 // "auto"/"on"/"off" mean the same thing in both.

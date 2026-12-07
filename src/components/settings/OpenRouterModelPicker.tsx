@@ -18,9 +18,15 @@ interface Props {
   value: string;
   onChange: (modelId: string) => void;
   placeholder?: string;
+  id?: string;
 }
 
-export function OpenRouterModelPicker({ value, onChange, placeholder }: Props) {
+export function OpenRouterModelPicker({
+  value,
+  onChange,
+  placeholder,
+  id,
+}: Props) {
   const [models, setModels] = useState<PickerModel[]>([]);
   const [loadFailed, setLoadFailed] = useState(false);
   const [query, setQuery] = useState(value);
@@ -67,6 +73,7 @@ export function OpenRouterModelPicker({ value, onChange, placeholder }: Props) {
   return (
     <div ref={rootRef} style={{ position: "relative" }}>
       <input
+        id={id}
         className="notes-area"
         placeholder={
           placeholder ??
