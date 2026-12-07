@@ -31,6 +31,7 @@ export const DEFAULT_LYRICS_CANDIDATE_COUNT = 3;
 
 export function clampLyricsCandidateCount(n: number | undefined): number {
   const v = Math.round(n ?? DEFAULT_LYRICS_CANDIDATE_COUNT);
+  if (!Number.isFinite(v)) return DEFAULT_LYRICS_CANDIDATE_COUNT;
   return Math.min(
     MAX_LYRICS_CANDIDATE_COUNT,
     Math.max(MIN_LYRICS_CANDIDATE_COUNT, v),

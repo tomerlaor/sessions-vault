@@ -51,10 +51,19 @@ import {
   streamLyricsSuggestion,
   generateNextWordOptions,
   generatePopupSuggestions,
+  generateLyricsLineCandidates,
+  resolveFeatureConfig,
   testAIConnection,
 } from "../src/lib/ai";
-import { RANKING_ENABLED } from "../src/lib/ai-settings";
-import { OPENROUTER_DECISIONS_URL } from "../src/lib/openrouter-decisions";
+import {
+  RANKING_ENABLED,
+  DEFAULT_OPENROUTER_MODEL_ID,
+} from "../src/lib/ai-settings";
+import {
+  OPENROUTER_DECISIONS_URL,
+  OPENROUTER_DECISIONS_MODELS_URL,
+  resetOpenRouterDecisionsModelsCache,
+} from "../src/lib/openrouter-decisions";
 import type { AIConfig } from "../src/types";
 
 // ensureTextCapableConfig's existing (pre-#143) safety net still does a
@@ -100,6 +109,7 @@ describe("ranking disabled: no ai.ts call site reaches the decisions endpoint", 
     generateObjectMock.mockClear();
     generateTextMock.mockClear();
     streamTextMock.mockClear();
+    resetOpenRouterDecisionsModelsCache();
     fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
   });
@@ -138,18 +148,98 @@ describe("ranking disabled: no ai.ts call site reaches the decisions endpoint", 
     expect(generateTextMock).toHaveBeenCalledTimes(1);
   });
 
-  // #143 M3: a ranking-only model that would otherwise end up as the writer
-  // (here, because RANKING_ENABLED is off) must never get a plain chat
-  // request either — ensureTextCapableConfig's existing safety net swaps it
-  // for the generator model instead.
-  it("falls back to the generator model rather than sending a chat request to a ranking-only model", async () => {
-    const cfgWithRankingModelAsDefault: AIConfig = {
-      ...legacyRankingCfg,
-      model: "typesafe/jev-1.14",
-    };
-    await testAIConnection(cfgWithRankingModelAsDefault);
+  it("generateLyricsLineCandidates never calls the decisions endpoint", async () => {
+    generateObjectMock.mockResolvedValueOnce({
+      object: { candidates: [{ text: "a line" }] },
+      usage: {},
+      finishReason: "stop",
+      response: { modelId: "mock" },
+    });
+    await generateLyricsLineCandidates(legacyRankingCfg, "sys", "prompt");
+    expect(decisionsEndpointCalls(fetchMock)).toBe(0);
+    expect(generateObjectMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("writer fallback: skip a ranking-only cfg.model when no generator is set", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    generateObjectMock.mockClear();
+    generateTextMock.mockClear();
+    streamTextMock.mockClear();
+    resetOpenRouterDecisionsModelsCache();
+    fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetOpenRouterDecisionsModelsCache();
+  });
+
+  const noGenerator: AIConfig = {
+    provider: "openrouter",
+    apiKey: "or-key",
+    baseUrl: "",
+    model: "typesafe/jev-1.14",
+  };
+
+  it("testAIConnection falls back to the OpenRouter default (Haiku 5.5) when no generator is set", async () => {
+    await testAIConnection(noGenerator);
     expect(decisionsEndpointCalls(fetchMock)).toBe(0);
     const usedModel = generateTextMock.mock.calls[0][0].model;
-    expect(usedModel.modelId).toBe("anthropic/claude-haiku-4.5");
+    expect(usedModel.modelId).toBe(DEFAULT_OPENROUTER_MODEL_ID);
+    expect(usedModel.modelId).toBe("anthropic/claude-haiku-5.5");
+  });
+
+  it("streamLyricsSuggestion falls back to the default, not the ranking-only model", async () => {
+    const iter = streamLyricsSuggestion(noGenerator, "sys", "prompt");
+    for await (const chunk of iter) {
+      expect(typeof chunk).toBe("string");
+    }
+    expect(decisionsEndpointCalls(fetchMock)).toBe(0);
+    const usedModel = streamTextMock.mock.calls[0][0].model;
+    expect(usedModel.modelId).toBe(DEFAULT_OPENROUTER_MODEL_ID);
+  });
+
+  it("generateNextWordOptions via a lyricsModel override falls back to the default", async () => {
+    const cfg: AIConfig = {
+      provider: "openrouter",
+      apiKey: "or-key",
+      baseUrl: "",
+      model: "anthropic/claude-haiku-5.5",
+      lyricsModel: "typesafe/jev-1.14",
+    };
+    await generateNextWordOptions(
+      resolveFeatureConfig(cfg, "lyrics"),
+      "sys",
+      "prompt",
+    );
+    expect(decisionsEndpointCalls(fetchMock)).toBe(0);
+    const usedModel = generateObjectMock.mock.calls[0][0].model;
+    expect(usedModel.modelId).toBe(DEFAULT_OPENROUTER_MODEL_ID);
+  });
+
+  it("falls back for a catalog-only decisions id (not in the jev-* pattern)", async () => {
+    fetchMock.mockImplementation(async (url: unknown) => {
+      if (String(url) === OPENROUTER_DECISIONS_MODELS_URL) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [{ id: "acme/rank-only", name: "Acme Ranker" }],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    await testAIConnection({
+      provider: "openrouter",
+      apiKey: "or-key",
+      baseUrl: "",
+      model: "acme/rank-only",
+    });
+    expect(decisionsEndpointCalls(fetchMock)).toBe(0);
+    const usedModel = generateTextMock.mock.calls[0][0].model;
+    expect(usedModel.modelId).toBe(DEFAULT_OPENROUTER_MODEL_ID);
   });
 });

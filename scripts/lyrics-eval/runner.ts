@@ -6,7 +6,7 @@ import type { LanguageModelUsage } from "ai";
 import {
   generateLyricsLineCandidates,
   generateNextWordOptions,
-  isLyricsModelDecisions,
+  isRankingActive,
   streamLyricsSuggestion,
   type LyricsCallMetrics,
   type LyricsGeneratorStageMetrics,
@@ -690,7 +690,10 @@ export async function runEval(
     });
   }
 
-  const decisions = await isLyricsModelDecisions(cfg);
+  // Only label the run as "model + generator" when ranking is actually
+  // active — isLyricsModelDecisions can still be true for a legacy jev
+  // config even with RANKING_ENABLED off, and that must not show up here.
+  const ranking = isRankingActive(cfg);
   return {
     meta: {
       model: cfg.model,
@@ -698,7 +701,9 @@ export async function runEval(
       n,
       generatedAt: new Date().toISOString(),
       fixtureCount: fixtures.length,
-      generatorModel: decisions ? cfg.lyricsGeneratorModel : undefined,
+      generatorModel: ranking
+        ? cfg.lyricsGeneratorModel || cfg.model
+        : undefined,
       promptVersion: PROMPT_VERSION,
       candidatesMode: options?.candidates ?? false,
     },

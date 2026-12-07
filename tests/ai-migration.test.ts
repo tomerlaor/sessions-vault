@@ -197,3 +197,140 @@ describe("migrateAIConfig: candidate count clamp (#141)", () => {
     expect(migrateAIConfig(cfg).lyricsCandidateCount).toBeUndefined();
   });
 });
+
+describe("migrateAIConfig: model and lyricsModel are independent", () => {
+  it("moves a ranking-only default model even when lyricsModel is a writer", () => {
+    const cfg: AIConfig = {
+      provider: "openrouter",
+      apiKey: "sk-keep",
+      baseUrl: "",
+      model: "typesafe/jev-1.14",
+      lyricsModel: "gpt-4o",
+    };
+    const migrated = migrateAIConfig(cfg);
+    expect(migrated.lyricsRankingModel).toBe("typesafe/jev-1.14");
+    expect(migrated.model).toBe("anthropic/claude-haiku-5.5");
+    expect(migrated.lyricsModel).toBe("gpt-4o");
+    expect(migrated.apiKey).toBe("sk-keep");
+  });
+
+  it("moves both fields in a single pass when model and lyricsModel are ranking-only", () => {
+    const cfg: AIConfig = {
+      provider: "openrouter",
+      apiKey: "",
+      baseUrl: "",
+      model: "typesafe/jev-1.14",
+      lyricsModel: "typesafe/jev-router",
+      lyricsGeneratorModel: "anthropic/claude-haiku-4.5",
+    };
+    const migrated = migrateAIConfig(cfg);
+    // lyricsModel is inspected first, so it seeds lyricsRankingModel;
+    // model's jev then does not overwrite an already-set ranking model.
+    expect(migrated.lyricsRankingModel).toBe("typesafe/jev-router");
+    expect(migrated.lyricsModel).toBe("anthropic/claude-haiku-4.5");
+    expect(migrated.model).toBe("anthropic/claude-haiku-4.5");
+    expect(migrateAIConfig(migrated)).toEqual(migrated);
+  });
+
+  it("keeps an already-saved lyricsRankingModel rather than overwriting it", () => {
+    const cfg: AIConfig = {
+      provider: "openrouter",
+      apiKey: "",
+      baseUrl: "",
+      model: "typesafe/jev-1.14",
+      lyricsModel: "typesafe/jev-router",
+      lyricsRankingModel: "already/ranker",
+    };
+    expect(migrateAIConfig(cfg).lyricsRankingModel).toBe("already/ranker");
+  });
+
+  it("moves a catalog-only id when lyricsDecisionsMode is on", () => {
+    const cfg: AIConfig = {
+      provider: "openrouter",
+      apiKey: "",
+      baseUrl: "",
+      model: "acme/rank-only",
+      lyricsDecisionsMode: "on",
+    };
+    const migrated = migrateAIConfig(cfg);
+    expect(migrated.lyricsRankingModel).toBe("acme/rank-only");
+    expect(migrated.model).toBe("anthropic/claude-haiku-5.5");
+    expect(migrated).not.toHaveProperty("lyricsDecisionsMode");
+  });
+
+  it("moves a catalog-only id supplied via knownRankingIds even in auto mode", () => {
+    const cfg: AIConfig = {
+      provider: "openrouter",
+      apiKey: "",
+      baseUrl: "",
+      model: "acme/rank-only",
+      lyricsDecisionsMode: "auto",
+    };
+    const migrated = migrateAIConfig(cfg, new Set(["acme/rank-only"]));
+    expect(migrated.lyricsRankingModel).toBe("acme/rank-only");
+    expect(migrated.model).toBe("anthropic/claude-haiku-5.5");
+  });
+});
+
+describe("migrateAIConfig: idempotence fuzz", () => {
+  it("migrate(migrate(x)) equals migrate(x) over the legacy-field combos", () => {
+    const models = [
+      "",
+      "anthropic/claude-haiku-5.5",
+      "anthropic/claude-haiku-4.5",
+      "typesafe/jev-1.14",
+      "typesafe/jev-router",
+      "gpt-4o",
+      "acme/rank-only",
+    ];
+    const lyricsModels = [undefined, ...models];
+    const generators = [
+      undefined,
+      "",
+      "anthropic/claude-haiku-4.5",
+      "anthropic/claude-haiku-5.5",
+    ];
+    const rankingModels = [undefined, "", "typesafe/jev-1.14"];
+    const modes = [undefined, "auto", "on", "off"] as const;
+    const counts = [undefined, 1, 3, 8];
+
+    let checked = 0;
+    for (const model of models) {
+      for (const lyricsModel of lyricsModels) {
+        for (const lyricsGeneratorModel of generators) {
+          for (const lyricsRankingModel of rankingModels) {
+            for (const lyricsDecisionsMode of modes) {
+              for (const lyricsCandidateCount of counts) {
+                const cfg: AIConfig = {
+                  provider: "openrouter",
+                  apiKey: "k",
+                  baseUrl: "",
+                  model,
+                  ...(lyricsModel !== undefined ? { lyricsModel } : {}),
+                  ...(lyricsGeneratorModel !== undefined
+                    ? { lyricsGeneratorModel }
+                    : {}),
+                  ...(lyricsRankingModel !== undefined
+                    ? { lyricsRankingModel }
+                    : {}),
+                  ...(lyricsDecisionsMode !== undefined
+                    ? { lyricsDecisionsMode }
+                    : {}),
+                  ...(lyricsCandidateCount !== undefined
+                    ? { lyricsCandidateCount }
+                    : {}),
+                };
+                const once = migrateAIConfig(cfg);
+                const twice = migrateAIConfig(once);
+                expect(twice).toEqual(once);
+                checked++;
+              }
+            }
+          }
+        }
+      }
+    }
+    // 7 models × 8 lyricsModels × 4 generators × 3 rankingModels × 4 modes × 4 counts
+    expect(checked).toBe(7 * 8 * 4 * 3 * 4 * 4);
+  });
+});

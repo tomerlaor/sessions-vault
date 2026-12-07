@@ -16,6 +16,10 @@ import {
 } from "../src/lib/ai";
 import { isRankingOnlyModel } from "../src/lib/openrouter-decisions";
 import {
+  RANKING_ENABLED,
+  DEFAULT_OPENROUTER_MODEL_ID,
+} from "../src/lib/ai-settings";
+import {
   buildLyricsPopupPrompt,
   buildLyricsSuggestionPrompt,
   buildNextWordOptionsPrompt,
@@ -76,7 +80,7 @@ Decisions models (OpenRouter only — e.g. typesafe/jev-1.14, see docs/ai-eval.m
   decisions model rank them ("generate, then decide"). This path is gated by
   RANKING_ENABLED in src/lib/ai-settings.ts (off by default, #143) — flip it
   to true locally to exercise --decisions with this CLI.
-  --generator <id>         chat model that generates candidates (default anthropic/claude-haiku-4.5)
+  --generator <id>         chat model that generates candidates (default ${DEFAULT_OPENROUTER_MODEL_ID})
   --candidates <k>         candidates generated per suggestion, 2-3 (default 3)
   --decisions <m>          auto (default) | on | off — force --model's classification
 
@@ -116,8 +120,8 @@ Examples
   OPENROUTER_API_KEY=sk-or-... npm run ai -- ping --model typesafe/jev-router
   npm run ai -- tab --section Chorus --chords "C G Am F" --instruments guitar,bass --model <id>
   npm run ai -- lyrics --lyrics "I walk alone\\nthrough the empty street" --mode next_line --model <id>
-  npm run ai -- eval --model anthropic/claude-haiku-4.5 --n 3 --rubric
-  OPENROUTER_API_KEY=sk-or-... npm run ai -- eval --model typesafe/jev-1.14 --generator anthropic/claude-haiku-4.5 --n 3 --rubric
+  npm run ai -- eval --model anthropic/claude-haiku-5.5 --n 3 --rubric
+  OPENROUTER_API_KEY=sk-or-... npm run ai -- eval --model typesafe/jev-1.14 --generator anthropic/claude-haiku-5.5 --n 3 --rubric
   npm run ai -- eval --model anthropic/claude-haiku-5.5 --n 3 --rubric --reasoning default
 `;
 
@@ -143,7 +147,7 @@ const { values, positionals } = parseArgs({
     n: { type: "string", default: "3" },
     rubric: { type: "boolean", default: false },
     "line-candidates": { type: "boolean", default: false },
-    generator: { type: "string", default: "anthropic/claude-haiku-4.5" },
+    generator: { type: "string", default: DEFAULT_OPENROUTER_MODEL_ID },
     candidates: { type: "string", default: "3" },
     decisions: { type: "string", default: "auto" },
     reasoning: { type: "string", default: "off" },
@@ -177,39 +181,69 @@ export function resolveLyricsReasoning(flag: string): LyricsReasoningSetting {
     : (flag as LyricsReasoningSetting);
 }
 
-export function buildConfig(): AIConfig {
-  const provider = values.provider as AIProvider;
+export const DECISIONS_ON_NOOP_WARNING =
+  "--decisions on has no effect while RANKING_ENABLED is false in src/lib/ai-settings.ts; flip that flag to exercise the ranking path.";
+
+export function parseCandidatesOption(raw: string): number {
+  const candidates = Number(raw);
+  if (!Number.isInteger(candidates) || candidates < 2 || candidates > 3) {
+    throw new Error("--candidates must be an integer between 2 and 3");
+  }
+  return candidates;
+}
+
+export type CliConfigOptions = {
+  provider?: string;
+  model?: string;
+  "base-url"?: string;
+  generator?: string;
+  candidates?: string;
+  decisions?: string;
+  reasoning?: string;
+};
+
+export function buildConfigFrom(opts: CliConfigOptions): AIConfig {
+  const provider = (opts.provider ?? "openrouter") as AIProvider;
   const local = provider === "ollama" || provider === "lmstudio";
   const keyVar = KEY_ENV[provider];
   const apiKey = keyVar ? (process.env[keyVar] ?? "") : "";
   if (!local && !apiKey) fail(`set ${keyVar} in your environment`);
-  const decisions = values.decisions as string;
+  const decisions = opts.decisions ?? "auto";
   if (!["auto", "on", "off"].includes(decisions)) {
     fail('--decisions must be "auto", "on", or "off"');
   }
-  const candidates = Number(values.candidates);
-  if (!Number.isInteger(candidates) || candidates < 2 || candidates > 3) {
-    fail("--candidates must be an integer between 2 and 3");
+  let candidates: number;
+  try {
+    candidates = parseCandidatesOption(opts.candidates ?? "3");
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
   }
-  const model = values.model ?? process.env.AI_MODEL ?? "";
+  const model = opts.model ?? process.env.AI_MODEL ?? "";
   // #143: the actual ranking call sites in src/lib/ai.ts gate on
   // lyricsRankingEnabled/lyricsRankingModel (plus RANKING_ENABLED) rather
   // than lyricsDecisionsMode — mirror --decisions into those fields so this
   // CLI's existing flags keep driving the pipeline once that flag is on.
   const looksLikeRanking =
     decisions === "on" || (decisions !== "off" && isRankingOnlyModel(model));
+  if (decisions === "on" && !RANKING_ENABLED) {
+    console.warn(DECISIONS_ON_NOOP_WARNING);
+  }
   return {
     provider,
     apiKey,
-    baseUrl: values["base-url"] ?? "",
+    baseUrl: opts["base-url"] ?? "",
     model,
-    lyricsGeneratorModel: values.generator,
+    lyricsGeneratorModel: opts.generator ?? DEFAULT_OPENROUTER_MODEL_ID,
     lyricsCandidateCount: candidates,
     lyricsDecisionsMode: decisions as LyricsDecisionsMode,
-    lyricsReasoning: resolveLyricsReasoning(values.reasoning),
+    lyricsReasoning: resolveLyricsReasoning(opts.reasoning ?? "off"),
     lyricsRankingEnabled: looksLikeRanking,
     lyricsRankingModel: looksLikeRanking ? model : undefined,
   };
+}
+
+export function buildConfig(): AIConfig {
+  return buildConfigFrom(values);
 }
 
 function slugify(id: string): string {

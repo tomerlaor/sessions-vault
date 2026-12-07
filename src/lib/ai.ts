@@ -415,13 +415,44 @@ function buildRankingConfig(cfg: AIConfig): AIConfig {
   return { ...cfg, model: cfg.lyricsRankingModel || cfg.model };
 }
 
-// The config the generator stage runs with: same connection, but the
-// user's chosen (or default) generator model instead of the decisions model.
-function buildGeneratorConfig(cfg: AIConfig): AIConfig {
-  return {
-    ...cfg,
-    model: cfg.lyricsGeneratorModel || cfg.model || DEFAULT_MODELS.openrouter,
-  };
+// The config the generator/writer stage runs with: same connection, but a
+// text-capable model instead of the ranking-only one. The UI no longer
+// sets lyricsGeneratorModel (#143), so we must not fall through to
+// cfg.model when that id is itself ranking-only — that's the common case
+// inside ensureTextCapableConfig, where cfg.model IS the ranker.
+interface WriterModelOptions {
+  // Set when the caller already knows cfg.model is ranking-only, including
+  // catalog-only ids that isDecisionsModelId can't see without a fetch.
+  // ensureTextCapableConfig always passes this.
+  currentModelIsRankingOnly?: boolean;
+  knownDecisionIds?: Set<string>;
+}
+
+function isUsableWriterModel(
+  id: string | undefined,
+  knownDecisionIds?: Set<string>,
+): id is string {
+  return !!id && !isDecisionsModelId(id, knownDecisionIds);
+}
+
+function defaultWriterModel(provider: AIConfig["provider"]): string {
+  return DEFAULT_MODELS[provider] || DEFAULT_OPENROUTER_MODEL_ID;
+}
+
+function buildGeneratorConfig(
+  cfg: AIConfig,
+  opts?: WriterModelOptions,
+): AIConfig {
+  const known = opts?.knownDecisionIds;
+  const writer =
+    (isUsableWriterModel(cfg.lyricsGeneratorModel, known)
+      ? cfg.lyricsGeneratorModel
+      : undefined) ||
+    (!opts?.currentModelIsRankingOnly && isUsableWriterModel(cfg.model, known)
+      ? cfg.model
+      : undefined) ||
+    defaultWriterModel(cfg.provider);
+  return { ...cfg, model: writer };
 }
 
 // Resolves whether `cfg.model` (already feature-resolved by the caller) is
@@ -449,7 +480,9 @@ export async function isLyricsModelDecisions(cfg: AIConfig): Promise<boolean> {
 // have no ranking step of their own.
 async function ensureTextCapableConfig(cfg: AIConfig): Promise<AIConfig> {
   if (cfg.provider !== "openrouter") return cfg;
-  return (await isLyricsModelDecisions(cfg)) ? buildGeneratorConfig(cfg) : cfg;
+  if (!(await isLyricsModelDecisions(cfg))) return cfg;
+  // cfg.model has just been classified as ranking-only (pattern or catalog).
+  return buildGeneratorConfig(cfg, { currentModelIsRankingOnly: true });
 }
 
 function emptyUsage(): LanguageModelUsage {

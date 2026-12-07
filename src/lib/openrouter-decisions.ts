@@ -161,6 +161,10 @@ export function resolveIsDecisionsModel(
 
 let decisionsCache: Promise<OpenRouterModel[]> | null = null;
 
+export function resetOpenRouterDecisionsModelsCache(): void {
+  decisionsCache = null;
+}
+
 // Mirrors fetchOpenRouterModels in ./openrouter: no API key needed, cached
 // for the session, and a failed fetch is not cached so the next call retries.
 export function fetchOpenRouterDecisionsModels(

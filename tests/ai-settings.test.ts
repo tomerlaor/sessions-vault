@@ -43,6 +43,7 @@ describe("candidate count bounds (#141: capped at 3 everywhere)", () => {
     expect(clampLyricsCandidateCount(4)).toBe(3);
     expect(clampLyricsCandidateCount(8)).toBe(3);
     expect(clampLyricsCandidateCount(undefined)).toBe(3);
+    expect(clampLyricsCandidateCount(Number.NaN)).toBe(3);
   });
 });
 
