@@ -23,14 +23,24 @@ vi.mock("../src/db/trace-client", () => ({
   rotateInstallSalt: rotateInstallSaltMock,
 }));
 
+const { clearStyleEventSpanIdsMock } = vi.hoisted(() => ({
+  clearStyleEventSpanIdsMock: vi.fn(),
+}));
+
+vi.mock("../src/db/queries/lyrics-ai", () => ({
+  clearStyleEventSpanIds: clearStyleEventSpanIdsMock,
+}));
+
 import {
   getActiveTraceStore,
   clearAiActivityLog,
   getAiActivityLogCount,
   setKeepAiActivityLog,
   pruneAiActivityLogIfEnabled,
+  recordAiOutcome,
   resetTraceRuntimeForTests,
 } from "../src/lib/ai-trace/runtime";
+import type { OutcomeRecord, TraceStore } from "../src/lib/ai-trace/types";
 
 function makeFakeDb(selectResult: unknown[] = []) {
   const calls: { sql: string; params: unknown[] }[] = [];
@@ -53,6 +63,8 @@ beforeEach(() => {
   getTraceDbMock.mockReset();
   getInstallSaltMock.mockReset();
   rotateInstallSaltMock.mockReset();
+  clearStyleEventSpanIdsMock.mockReset();
+  clearStyleEventSpanIdsMock.mockResolvedValue(undefined);
   resetTraceRuntimeForTests();
 });
 
@@ -169,6 +181,7 @@ describe("setKeepAiActivityLog", () => {
     expect(calls.some((c) => c.sql === "DELETE FROM ai_outcomes")).toBe(true);
     expect(calls.some((c) => c.sql.includes("ai_trace_meta"))).toBe(false);
     expect(rotateInstallSaltMock).toHaveBeenCalled();
+    expect(clearStyleEventSpanIdsMock).toHaveBeenCalled();
   });
 
   it("never opens ai-traces.db when turning off a setting that was already off and never touched this session (nit, #118)", async () => {
@@ -233,6 +246,7 @@ describe("clearAiActivityLog", () => {
 
     expect(calls.some((c) => c.sql === "DELETE FROM ai_spans")).toBe(true);
     expect(rotateInstallSaltMock).toHaveBeenCalled();
+    expect(clearStyleEventSpanIdsMock).toHaveBeenCalled();
   });
 });
 
@@ -252,6 +266,67 @@ describe("getAiActivityLogCount", () => {
     getTraceDbMock.mockResolvedValue(db);
 
     expect(await getAiActivityLogCount()).toBe(7);
+  });
+});
+
+describe("recordAiOutcome (T3, #91)", () => {
+  function makeOutcome(suggestionId: string): OutcomeRecord {
+    return {
+      suggestionId,
+      spanId: "span-1",
+      candidateIndex: 0,
+      outcome: "accepted",
+      tag: null,
+      decidedAt: Date.now(),
+      latencyToDecisionMs: 500,
+      feedbackMode: null,
+      surface: null,
+      trigger: null,
+      candidateKind: null,
+    };
+  }
+
+  it("a captured store handle is used instead of re-fetching the active store, so a stale handle drops the write (N2)", async () => {
+    getAiActivityConfigMock.mockResolvedValue({ keepAiActivityLog: true });
+    const writeOutcome = vi.fn();
+    await recordAiOutcome(makeOutcome("span-1:0"), {
+      writeOutcome,
+    } as unknown as TraceStore);
+    expect(writeOutcome).toHaveBeenCalledTimes(1);
+    // The active store was never consulted.
+    expect(getTraceDbMock).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing while the activity log is off (the opt-in gate)", async () => {
+    getAiActivityConfigMock.mockResolvedValue({ keepAiActivityLog: false });
+
+    await recordAiOutcome(makeOutcome("span-1:0"));
+
+    expect(getTraceDbMock).not.toHaveBeenCalled();
+  });
+
+  it("writes through the active store once the setting is on", async () => {
+    getAiActivityConfigMock.mockResolvedValue({ keepAiActivityLog: true });
+    const { db, calls } = makeFakeDb();
+    getTraceDbMock.mockResolvedValue(db);
+    getInstallSaltMock.mockResolvedValue("salt");
+
+    await recordAiOutcome(makeOutcome("span-1:0"));
+    // writeOutcome only buffers — force it to disk the same way a span
+    // write would eventually get flushed.
+    const { store } = await getActiveTraceStore();
+    await store?.flush();
+
+    expect(calls.some((c) => c.sql.includes("INSERT INTO ai_outcomes"))).toBe(
+      true,
+    );
+  });
+
+  it("never throws when the settings read fails", async () => {
+    getAiActivityConfigMock.mockRejectedValue(new Error("db locked"));
+    await expect(
+      recordAiOutcome(makeOutcome("span-1:0")),
+    ).resolves.toBeUndefined();
   });
 });
 

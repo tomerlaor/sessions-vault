@@ -384,7 +384,10 @@ export function buildMarkdownReport(run: EvalRunResult): string {
     `- Generated: ${run.meta.generatedAt} · Fixtures: ${run.meta.fixtureCount} · n per case: ${run.meta.n}` +
       (run.meta.promptVersion
         ? ` · Prompt version: \`${run.meta.promptVersion}\``
-        : ""),
+        : "") +
+      (run.meta.candidatesMode
+        ? " · Path: multi-candidate (`--line-candidates`)"
+        : " · Path: legacy single-line"),
   );
   lines.push(
     `- Total trials: ${stats.totalTrials} (errors: ${stats.errorCount} (length/reasoning: ${stats.errorKinds.lengthOrReasoning}, other: ${stats.errorKinds.other}))`,
@@ -477,10 +480,17 @@ export function buildMarkdownReport(run: EvalRunResult): string {
 
   if (stats.pickerAccuracy.trialsWithCandidates > 0) {
     const pa = stats.pickerAccuracy;
+    // S3 (R5 review): under --line-candidates the "pick" is always
+    // rankLineCandidates' top (the local prosody-engine ranker), even when
+    // the model under test is a decisions model — the decisions pick is
+    // only the generator-stage winner, which the local ranker re-ranks on
+    // top of. Only a plain (non-candidates) decisions run is actually the
+    // decisions model's own "jev" pick.
+    const pickerLabel = run.meta.candidatesMode ? "local ranker" : "jev pick";
     lines.push("## Picker accuracy");
     lines.push("");
     lines.push(
-      'Each decisions-path trial is scored on every pre-ranking candidate. The pick is what the app would return; first is the generator\'s unranked top candidate; random is the expected pass rate of a uniformly chosen candidate; oracle is the pass rate if the picker always chose a passing candidate when one exists. A candidate "passes" when none of its checks failed. "Best" means the fewest failed checks (ties count as accurate).',
+      `Each ${run.meta.candidatesMode ? "--line-candidates" : "decisions-path"} trial is scored on every pre-ranking candidate. The pick is what the app would return; first is the generator's unranked top candidate; random is the expected pass rate of a uniformly chosen candidate; oracle is the pass rate if the picker always chose a passing candidate when one exists. A candidate "passes" when none of its checks failed. "Best" means the fewest failed checks (ties count as accurate).`,
     );
     lines.push("");
     lines.push(
@@ -489,7 +499,7 @@ export function buildMarkdownReport(run: EvalRunResult): string {
     lines.push("");
     lines.push("| Selector | Pass rate |");
     lines.push("| --- | --- |");
-    lines.push(`| jev pick | ${pct(pa.pickPassRate)} |`);
+    lines.push(`| ${pickerLabel} | ${pct(pa.pickPassRate)} |`);
     lines.push(`| first candidate | ${pct(pa.firstPassRate)} |`);
     lines.push(`| random candidate | ${pct(pa.randomPassRate)} |`);
     lines.push(`| oracle (best candidate) | ${pct(pa.oraclePassRate)} |`);
