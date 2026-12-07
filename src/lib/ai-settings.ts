@@ -42,8 +42,13 @@ export function clampLyricsCandidateCount(n: number | undefined): number {
 // (isRankingOnlyModel, src/lib/openrouter-decisions.ts) is picked as the
 // default Model or a per-feature writer (Lyrics suggestions / Tab
 // structure) instead of under Suggestion ranking.
-export const RANKING_ONLY_WRITER_WARNING =
-  "This model can only rank suggestions, not write them. Pick it under Suggestion ranking instead.";
+export const RANKING_ONLY_WRITER_WARNING_BASE =
+  "This model can only rank suggestions, not write them.";
+
+// Don't point at Suggestion ranking while that block is "Coming soon".
+export const RANKING_ONLY_WRITER_WARNING = RANKING_ENABLED
+  ? `${RANKING_ONLY_WRITER_WARNING_BASE} Pick it under Suggestion ranking instead.`
+  : `${RANKING_ONLY_WRITER_WARNING_BASE} Suggestion ranking is coming soon.`;
 
 // Display-only friendly names for the Settings "Model" combobox — "Claude
 // Haiku 5.5 · anthropic/claude-haiku-5.5" rather than a bare id. Unknown ids

@@ -93,9 +93,12 @@ function RecommendedBadge() {
   );
 }
 
+export const RANKING_COMING_SOON_ID = "ai-provider-ranking-coming-soon";
+
 function ComingSoonBadge() {
   return (
     <span
+      id={RANKING_COMING_SOON_ID}
       style={{
         fontSize: 9,
         fontWeight: 700,
@@ -110,6 +113,10 @@ function ComingSoonBadge() {
       Coming soon
     </span>
   );
+}
+
+export function removeKeyConfirmMessage(providerLabel: string): string {
+  return `Remove the saved ${providerLabel} API key from Keychain? AI features will stop working until you add a new one.`;
 }
 
 function WriterWarning({ modelId }: { modelId: string }) {
@@ -189,7 +196,7 @@ export default function AIProviderSection({
     testResult === "ok"
       ? `✓ Connected to ${connectedLabel}${
           testDurationMs != null
-            ? ` (${(testDurationMs / 1000).toFixed(1)}s)`
+            ? ` (${(testDurationMs / 1000).toFixed(1)} s)`
             : ""
         }`
       : testResult === "error"
@@ -298,7 +305,10 @@ export default function AIProviderSection({
                     onClick={() => {
                       if (
                         window.confirm(
-                          "Remove the saved API key? AI features will stop working until you add a new one.",
+                          removeKeyConfirmMessage(
+                            PROVIDERS.find((p) => p.id === cfg.provider)
+                              ?.label ?? cfg.provider,
+                          ),
                         )
                       ) {
                         onRemoveKey();
@@ -464,7 +474,7 @@ export default function AIProviderSection({
             type="button"
             className="tb-btn"
             aria-expanded={advancedOpen}
-            aria-controls="ai-provider-advanced"
+            aria-controls={advancedOpen ? "ai-provider-advanced" : undefined}
             onClick={() => setAdvancedOpen((v) => !v)}
             style={{ fontSize: 11, padding: "4px 10px" }}
           >
@@ -556,7 +566,7 @@ export default function AIProviderSection({
                   >
                     Suggestion ranking
                   </span>
-                  <ComingSoonBadge />
+                  {!RANKING_ENABLED && <ComingSoonBadge />}
                 </div>
                 <label
                   htmlFor="ai-provider-ranking-enabled"
@@ -572,6 +582,9 @@ export default function AIProviderSection({
                   <input
                     id="ai-provider-ranking-enabled"
                     type="checkbox"
+                    aria-describedby={
+                      RANKING_ENABLED ? undefined : RANKING_COMING_SOON_ID
+                    }
                     disabled={!RANKING_ENABLED}
                     checked={
                       RANKING_ENABLED ? !!cfg.lyricsRankingEnabled : false

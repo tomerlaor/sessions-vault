@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import AIProviderSection from "../src/components/settings/AIProviderSection";
+import AIProviderSection, {
+  removeKeyConfirmMessage,
+} from "../src/components/settings/AIProviderSection";
 import type { AIConfig } from "../src/types";
 
 function renderSection(cfg: AIConfig, overrides: Record<string, unknown> = {}) {
@@ -108,7 +110,7 @@ describe("AIProviderSection markup", () => {
       testResult: "ok",
       testDurationMs: 420,
     });
-    expect(html).toContain("Connected to Claude Haiku 5.5 (0.4s)");
+    expect(html).toContain("Connected to Claude Haiku 5.5 (0.4 s)");
   });
 
   it("shows the test error text", () => {
@@ -123,16 +125,20 @@ describe("AIProviderSection markup", () => {
     const html = renderSection(openRouterCfg);
     expect(html).toMatch(/<button[^>]*aria-expanded="false"[^>]*>/);
     expect(html).toContain("Advanced model settings");
-    // Collapsed: the per-feature rows aren't in the markup at all.
+    // Collapsed: the per-feature rows aren't in the markup at all,
+    // and aria-controls is omitted so it doesn't point at an unmounted node.
     expect(html).not.toContain("Lyrics suggestions");
     expect(html).not.toContain("Suggestion ranking");
+    expect(html).not.toContain("aria-controls");
   });
 
   describe("Advanced model settings, open", () => {
     const html = renderSection(openRouterCfg, { initialAdvancedOpen: true });
 
-    it("aria-expanded flips to true", () => {
+    it("aria-expanded flips to true and aria-controls points at the mounted region", () => {
       expect(html).toMatch(/<button[^>]*aria-expanded="true"[^>]*>/);
+      expect(html).toContain('aria-controls="ai-provider-advanced"');
+      expect(html).toContain('id="ai-provider-advanced"');
     });
 
     it("shows labelled per-feature rows defaulting to 'Same as default'", () => {
@@ -152,6 +158,10 @@ describe("AIProviderSection markup", () => {
       );
       expect(html).toMatch(/id="ai-provider-ranking-enabled"[^>]*disabled=""/);
       expect(html).toContain('for="ai-provider-ranking-enabled"');
+      expect(html).toContain('id="ai-provider-ranking-coming-soon"');
+      expect(html).toContain(
+        'aria-describedby="ai-provider-ranking-coming-soon"',
+      );
     });
 
     it("hides the live Ranking model / Options per suggestion rows while RANKING_ENABLED is off", () => {
@@ -165,8 +175,14 @@ describe("AIProviderSection markup", () => {
         { initialAdvancedOpen: true },
       );
       expect(withBadPick).toContain(
-        "This model can only rank suggestions, not write them. Pick it under Suggestion ranking instead.",
+        "This model can only rank suggestions, not write them. Suggestion ranking is coming soon.",
       );
     });
+  });
+
+  it("Remove confirm names the provider and says the key is deleted from Keychain", () => {
+    expect(removeKeyConfirmMessage("OpenRouter")).toBe(
+      "Remove the saved OpenRouter API key from Keychain? AI features will stop working until you add a new one.",
+    );
   });
 });

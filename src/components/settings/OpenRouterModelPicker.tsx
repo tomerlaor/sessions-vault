@@ -134,7 +134,9 @@ export function OpenRouterModelPicker({
           }}
         >
           {matches.length === 0 && (
-            <div style={{ padding: 8, fontSize: 11, color: "var(--text-3)" }}>
+            <div
+              style={{ padding: 8, fontSize: 11, color: "var(--text-muted)" }}
+            >
               No matching models — the typed ID will be used as-is.
             </div>
           )}
@@ -171,8 +173,8 @@ export function OpenRouterModelPicker({
                       fontWeight: 700,
                       letterSpacing: "0.04em",
                       textTransform: "uppercase",
-                      color: "var(--accent)",
-                      border: "1px solid var(--accent)",
+                      color: "var(--text-muted)",
+                      border: "1px solid var(--line-2)",
                       borderRadius: 3,
                       padding: "0 4px",
                     }}
@@ -182,14 +184,16 @@ export function OpenRouterModelPicker({
                 )}
               </div>
               {m.name !== m.id && (
-                <div style={{ fontSize: 10, color: "var(--text-3)" }}>
+                <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
                   {m.name}
                 </div>
               )}
             </div>
           ))}
           {matches.length > MAX_VISIBLE && (
-            <div style={{ padding: 8, fontSize: 10, color: "var(--text-3)" }}>
+            <div
+              style={{ padding: 8, fontSize: 10, color: "var(--text-muted)" }}
+            >
               Showing {MAX_VISIBLE} of {matches.length} — keep typing to narrow
               down.
             </div>
@@ -197,7 +201,7 @@ export function OpenRouterModelPicker({
         </div>
       )}
       {loadFailed && (
-        <div style={{ fontSize: 10, color: "var(--text-3)", marginTop: 4 }}>
+        <div style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 4 }}>
           Couldn't load the model list (offline?). Type a model ID manually.
         </div>
       )}
