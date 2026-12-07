@@ -34,7 +34,7 @@
 .about-track {
   height: 8px;
   border-radius: 2px;
-  background: #ff5a00;
+  background: #ff6b35;
   opacity: 0.04;
 }
 
@@ -61,7 +61,7 @@
 }
 
 .about-name span {
-  color: #ff5a00;
+  color: #ff6b35;
 }
 
 .about-version {
@@ -81,7 +81,7 @@
 .about-link {
   background: none;
   border: none;
-  color: #ff5a00;
+  color: #ff6b35;
   font-size: 11px;
   cursor: pointer;
   padding: 0;

@@ -7,6 +7,7 @@ import {
   useRef,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import seshkiLockup from "./assets/brand/lockup-horizontal.svg";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { checkpointDb } from "./db/client";
@@ -227,88 +228,28 @@ export default function App() {
         <div className="title">
           <svg
             width="18"
-            height="22"
-            viewBox="6 6 60 68"
+            height="18"
+            viewBox="106 106 812 812"
             fill="none"
             xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
             style={{ flexShrink: 0 }}
           >
-            <rect x="8" y="8" width="40" height="9" rx="2.5" fill="#ff5a00" />
-            <rect
-              x="52"
-              y="8"
-              width="14"
-              height="9"
-              rx="2.5"
-              fill="#ff5a00"
-              opacity="0.3"
-            />
-            <rect
-              x="8"
-              y="21"
-              width="20"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
-            />
-            <rect
-              x="32"
-              y="21"
-              width="34"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
-            />
-            <rect
-              x="8"
-              y="34"
-              width="30"
-              height="9"
-              rx="2.5"
-              fill="#ff5a00"
-              opacity="0.6"
-            />
-            <rect
-              x="42"
-              y="34"
-              width="24"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
-            />
-            <rect
-              x="8"
-              y="47"
-              width="14"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
-            />
-            <rect
-              x="26"
-              y="47"
-              width="40"
-              height="9"
-              rx="2.5"
-              fill="#ff5a00"
-              opacity="0.85"
-            />
-            <rect
-              x="8"
-              y="60"
-              width="24"
-              height="9"
-              rx="2.5"
-              fill="#ff5a00"
-              opacity="0.35"
-            />
-            <rect
-              x="36"
-              y="60"
-              width="30"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
+            <path
+              d="
+      M 212.00 566.60
+      C 237.70 549.74  267.81 477.20  290.00 482.60
+      C 313.81 488.40  334.82 617.91  350.00 600.20
+      C 370.82 575.91  372.94 346.20  398.00 356.60
+      C 426.94 368.60  474.00 667.40  512.00 667.40
+      C 550.00 667.40  597.06 368.60  626.00 356.60
+      C 651.06 346.20  653.18 575.91  674.00 600.20
+      C 689.18 617.91  710.19 488.40  734.00 482.60
+      C 756.19 477.20  786.30 549.74  812.00 566.60"
+              stroke="#F2EDE4"
+              strokeWidth="52"
+              strokeLinecap="round"
+              strokeLinejoin="round"
             />
           </svg>
           <span
@@ -326,7 +267,7 @@ export default function App() {
               fontSize: 13,
               fontWeight: 700,
               letterSpacing: "-0.01em",
-              color: "#ff5a00",
+              color: "#FF6B35",
             }}
           >
             Ki
@@ -462,11 +403,7 @@ export default function App() {
             zIndex: 10,
           }}
         >
-          <Icon
-            name="music"
-            size={48}
-            style={{ color: "var(--text-3)", opacity: 0.4 }}
-          />
+          <img src={seshkiLockup} alt="SeshKi" style={{ height: 48 }} />
           <div style={{ fontSize: 18, fontWeight: 600 }}>No projects yet</div>
           <div style={{ color: "var(--text-2)", fontSize: 13 }}>
             Add a folder to start scanning for DAW projects

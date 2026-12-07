@@ -53,53 +53,28 @@ export function AboutWindow({ onClose }: Props) {
           <svg
             className="about-icon"
             width="48"
-            height="65"
-            viewBox="0 0 52 70"
+            height="48"
+            viewBox="106 106 812 812"
             fill="none"
             xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
           >
-            <rect x="0" y="0" width="36" height="8" rx="2" fill="#ff5a00" />
-            <rect
-              x="40"
-              y="0"
-              width="12"
-              height="8"
-              rx="2"
-              fill="#ff5a00"
-              opacity="0.3"
+            <path
+              d="
+      M 212.00 566.60
+      C 237.70 549.74  267.81 477.20  290.00 482.60
+      C 313.81 488.40  334.82 617.91  350.00 600.20
+      C 370.82 575.91  372.94 346.20  398.00 356.60
+      C 426.94 368.60  474.00 667.40  512.00 667.40
+      C 550.00 667.40  597.06 368.60  626.00 356.60
+      C 651.06 346.20  653.18 575.91  674.00 600.20
+      C 689.18 617.91  710.19 488.40  734.00 482.60
+      C 756.19 477.20  786.30 549.74  812.00 566.60"
+              stroke="#F2EDE4"
+              strokeWidth="52"
+              strokeLinecap="round"
+              strokeLinejoin="round"
             />
-            <rect x="0" y="13" width="18" height="8" rx="2" fill="#2a2a2a" />
-            <rect x="22" y="13" width="30" height="8" rx="2" fill="#2a2a2a" />
-            <rect
-              x="0"
-              y="26"
-              width="26"
-              height="8"
-              rx="2"
-              fill="#ff5a00"
-              opacity="0.6"
-            />
-            <rect x="30" y="26" width="22" height="8" rx="2" fill="#2a2a2a" />
-            <rect x="0" y="39" width="12" height="8" rx="2" fill="#2a2a2a" />
-            <rect
-              x="16"
-              y="39"
-              width="36"
-              height="8"
-              rx="2"
-              fill="#ff5a00"
-              opacity="0.85"
-            />
-            <rect
-              x="0"
-              y="52"
-              width="22"
-              height="8"
-              rx="2"
-              fill="#ff5a00"
-              opacity="0.35"
-            />
-            <rect x="26" y="52" width="26" height="8" rx="2" fill="#2a2a2a" />
           </svg>
 
           <h1 id="about-title" className="about-name">
