@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1024" height="1024" viewBox="0 0 1024 1024"
+     role="img" aria-label="SeshKi (small)">
+  <title>SeshKi (small)</title>
+  <desc>Simplified 3-peak waveform and heavier stroke for 16–32px sizes.</desc>
+  <defs>
+    <linearGradient id="icon-small-face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#242424"/>
+      <stop offset="100%" stop-color="#1A1A1A"/>
+    </linearGradient>
+    <linearGradient id="icon-small-edge" x1="0.15" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="184.33"
+        fill="url(#icon-small-face)"/>
+  <rect x="103.5" y="103.5" width="817.0" height="817.0"
+        rx="182.76" fill="none" stroke="url(#icon-small-edge)" stroke-width="8"/>
+  <path d="
+      M 232.00 548.10
+      C 258.14 528.76  285.33 436.62  310.40 453.10
+      C 345.06 475.89  380.27 680.47  411.20 665.90
+      C 447.47 648.81  478.40 358.10  512.00 358.10
+      C 545.60 358.10  576.53 648.81  612.80 665.90
+      C 643.73 680.47  678.94 475.89  713.60 453.10
+      C 738.67 436.62  765.86 528.76  792.00 548.10"
+        fill="none" stroke="#FF6B35" stroke-width="116"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

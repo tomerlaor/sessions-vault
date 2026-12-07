@@ -7,6 +7,7 @@ import {
   useRef,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import seshkiLockup from "./assets/brand/lockup-horizontal.svg";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { checkpointDb } from "./db/client";
@@ -227,88 +228,26 @@ export default function App() {
         <div className="title">
           <svg
             width="18"
-            height="22"
-            viewBox="6 6 60 68"
+            height="18"
+            viewBox="106 106 812 812"
             fill="none"
             xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
             style={{ flexShrink: 0 }}
           >
-            <rect x="8" y="8" width="40" height="9" rx="2.5" fill="#ff5a00" />
-            <rect
-              x="52"
-              y="8"
-              width="14"
-              height="9"
-              rx="2.5"
-              fill="#ff5a00"
-              opacity="0.3"
-            />
-            <rect
-              x="8"
-              y="21"
-              width="20"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
-            />
-            <rect
-              x="32"
-              y="21"
-              width="34"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
-            />
-            <rect
-              x="8"
-              y="34"
-              width="30"
-              height="9"
-              rx="2.5"
-              fill="#ff5a00"
-              opacity="0.6"
-            />
-            <rect
-              x="42"
-              y="34"
-              width="24"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
-            />
-            <rect
-              x="8"
-              y="47"
-              width="14"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
-            />
-            <rect
-              x="26"
-              y="47"
-              width="40"
-              height="9"
-              rx="2.5"
-              fill="#ff5a00"
-              opacity="0.85"
-            />
-            <rect
-              x="8"
-              y="60"
-              width="24"
-              height="9"
-              rx="2.5"
-              fill="#ff5a00"
-              opacity="0.35"
-            />
-            <rect
-              x="36"
-              y="60"
-              width="30"
-              height="9"
-              rx="2.5"
-              fill="rgba(255,255,255,0.14)"
+            <path
+              d="
+      M 232.00 548.10
+      C 258.14 528.76  285.33 436.62  310.40 453.10
+      C 345.06 475.89  380.27 680.47  411.20 665.90
+      C 447.47 648.81  478.40 358.10  512.00 358.10
+      C 545.60 358.10  576.53 648.81  612.80 665.90
+      C 643.73 680.47  678.94 475.89  713.60 453.10
+      C 738.67 436.62  765.86 528.76  792.00 548.10"
+              stroke="#F2EDE4"
+              strokeWidth="116"
+              strokeLinecap="round"
+              strokeLinejoin="round"
             />
           </svg>
           <span
@@ -319,17 +258,8 @@ export default function App() {
               color: "var(--text-0)",
             }}
           >
-            Sessions
-          </span>
-          <span
-            style={{
-              fontSize: 13,
-              fontWeight: 700,
-              letterSpacing: "-0.01em",
-              color: "#ff5a00",
-            }}
-          >
-            Vault
+            Sesh
+            <span style={{ color: "#FF6B35" }}>Ki</span>
           </span>
         </div>
         <div className="search">
@@ -462,11 +392,7 @@ export default function App() {
             zIndex: 10,
           }}
         >
-          <Icon
-            name="music"
-            size={48}
-            style={{ color: "var(--text-3)", opacity: 0.4 }}
-          />
+          <img src={seshkiLockup} alt="SeshKi" style={{ height: 48 }} />
           <div style={{ fontSize: 18, fontWeight: 600 }}>No projects yet</div>
           <div style={{ color: "var(--text-2)", fontSize: 13 }}>
             Add a folder to start scanning for DAW projects

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Features
+
+* rename the app from SessionsVault to SeshKi (display name only; package/crate names, bundle identifier, and keychain service names are unchanged). Upgrading from SessionsVault? Delete SessionsVault.app from Applications after installing SeshKi. Your projects, settings and keys carry over automatically — the bundle identifier is unchanged, so the data stays in place.
+* replace the arrangement-bar mark with the new SeshKi waveform logo across the app icon, titlebar, About window, and favicon.
+
 ### Build
 
 * Track `src-tauri/Cargo.lock`, set the crate MSRV to Rust 1.90, and run CI and release builds with `--locked` so dependency resolution stays reproducible and cannot pull crates that need a newer rustc.
