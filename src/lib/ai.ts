@@ -33,6 +33,14 @@ import {
 } from "./parse-ai-json";
 import { isLocalProvider } from "./lyrics-privacy";
 import {
+  RANKING_ENABLED,
+  DEFAULT_OPENROUTER_MODEL_ID,
+  MIN_LYRICS_CANDIDATE_COUNT,
+  MAX_LYRICS_CANDIDATE_COUNT,
+  DEFAULT_LYRICS_CANDIDATE_COUNT,
+  clampLyricsCandidateCount,
+} from "./ai-settings";
+import {
   createTraceContext,
   createTracingMiddleware,
   hashPrompt,
@@ -43,10 +51,10 @@ import {
   type TraceContext,
 } from "./ai-trace";
 
-const DEFAULT_MODELS: Record<string, string> = {
+export const DEFAULT_MODELS: Record<string, string> = {
   openai: "gpt-4.1-mini",
   anthropic: "claude-haiku-4-5-20251001",
-  openrouter: "anthropic/claude-haiku-4.5",
+  openrouter: DEFAULT_OPENROUTER_MODEL_ID,
   ollama: "llama3",
   lmstudio: "local-model",
 };
@@ -377,25 +385,74 @@ async function annotateTrace(
 // "generator" model produces the actual text and the decisions model only
 // ranks/judges it. See src/lib/openrouter-decisions.ts for the API itself.
 
-export const DEFAULT_LYRICS_CANDIDATE_COUNT = 4;
-const MIN_LYRICS_CANDIDATE_COUNT = 2;
-const MAX_LYRICS_CANDIDATE_COUNT = 8;
+export {
+  DEFAULT_LYRICS_CANDIDATE_COUNT,
+  MIN_LYRICS_CANDIDATE_COUNT,
+  MAX_LYRICS_CANDIDATE_COUNT,
+};
+const clampCandidateCount = clampLyricsCandidateCount;
 
-function clampCandidateCount(n: number | undefined): number {
-  const v = Math.round(n ?? DEFAULT_LYRICS_CANDIDATE_COUNT);
-  return Math.min(
-    MAX_LYRICS_CANDIDATE_COUNT,
-    Math.max(MIN_LYRICS_CANDIDATE_COUNT, v),
+// The single choke point every call site below checks before reaching the
+// OpenRouter Decisions ranking pipeline (rankByDecisions / pingDecisionsModel)
+// — see issue #143. False whenever RANKING_ENABLED is false, even for a
+// config that still carries a ranking model from before the #143 redesign
+// (lyricsRankingEnabled/lyricsRankingModel, or the legacy --decisions-style
+// fields scripts/ai-cli.ts sets).
+export function isRankingActive(cfg: AIConfig): boolean {
+  return (
+    RANKING_ENABLED &&
+    cfg.provider === "openrouter" &&
+    !!cfg.lyricsRankingEnabled &&
+    !!cfg.lyricsRankingModel
   );
 }
 
-// The config the generator stage runs with: same connection, but the
-// user's chosen (or default) generator model instead of the decisions model.
-function buildGeneratorConfig(cfg: AIConfig): AIConfig {
-  return {
-    ...cfg,
-    model: cfg.lyricsGeneratorModel || DEFAULT_MODELS.openrouter,
-  };
+// The config a ranking/decisions call goes out with: same connection, but
+// `model` swapped to the configured ranking model rather than the writer.
+// Only ever called once isRankingActive(cfg) has confirmed lyricsRankingModel
+// is set.
+function buildRankingConfig(cfg: AIConfig): AIConfig {
+  return { ...cfg, model: cfg.lyricsRankingModel || cfg.model };
+}
+
+// The config the generator/writer stage runs with: same connection, but a
+// text-capable model instead of the ranking-only one. The UI no longer
+// sets lyricsGeneratorModel (#143), so we must not fall through to
+// cfg.model when that id is itself ranking-only — that's the common case
+// inside ensureTextCapableConfig, where cfg.model IS the ranker.
+interface WriterModelOptions {
+  // Set when the caller already knows cfg.model is ranking-only, including
+  // catalog-only ids that isDecisionsModelId can't see without a fetch.
+  // ensureTextCapableConfig always passes this.
+  currentModelIsRankingOnly?: boolean;
+  knownDecisionIds?: Set<string>;
+}
+
+function isUsableWriterModel(
+  id: string | undefined,
+  knownDecisionIds?: Set<string>,
+): id is string {
+  return !!id && !isDecisionsModelId(id, knownDecisionIds);
+}
+
+function defaultWriterModel(provider: AIConfig["provider"]): string {
+  return DEFAULT_MODELS[provider] || DEFAULT_OPENROUTER_MODEL_ID;
+}
+
+function buildGeneratorConfig(
+  cfg: AIConfig,
+  opts?: WriterModelOptions,
+): AIConfig {
+  const known = opts?.knownDecisionIds;
+  const writer =
+    (isUsableWriterModel(cfg.lyricsGeneratorModel, known)
+      ? cfg.lyricsGeneratorModel
+      : undefined) ||
+    (!opts?.currentModelIsRankingOnly && isUsableWriterModel(cfg.model, known)
+      ? cfg.model
+      : undefined) ||
+    defaultWriterModel(cfg.provider);
+  return { ...cfg, model: writer };
 }
 
 // Resolves whether `cfg.model` (already feature-resolved by the caller) is
@@ -423,7 +480,9 @@ export async function isLyricsModelDecisions(cfg: AIConfig): Promise<boolean> {
 // have no ranking step of their own.
 async function ensureTextCapableConfig(cfg: AIConfig): Promise<AIConfig> {
   if (cfg.provider !== "openrouter") return cfg;
-  return (await isLyricsModelDecisions(cfg)) ? buildGeneratorConfig(cfg) : cfg;
+  if (!(await isLyricsModelDecisions(cfg))) return cfg;
+  // cfg.model has just been classified as ranking-only (pattern or catalog).
+  return buildGeneratorConfig(cfg, { currentModelIsRankingOnly: true });
 }
 
 function emptyUsage(): LanguageModelUsage {
@@ -769,22 +828,24 @@ export async function testAIConnection(
 ): Promise<void> {
   const trace = resolveTrace(options?.trace, { operation: "test_connection" });
   try {
-    if (cfg.provider === "openrouter" && (await isLyricsModelDecisions(cfg))) {
+    if (isRankingActive(cfg)) {
+      const rankingCfg = buildRankingConfig(cfg);
       const t0 = Date.now();
-      const response = await pingDecisionsModel(cfg);
-      trace.span.provider = cfg.provider;
-      trace.span.requestModel = cfg.model || cfg.provider;
+      const response = await pingDecisionsModel(rankingCfg);
+      trace.span.provider = rankingCfg.provider;
+      trace.span.requestModel = rankingCfg.model || rankingCfg.provider;
       trace.span.responseModel = response.model;
       trace.span.durationMs = Date.now() - t0;
       logAI("testAIConnection", {
-        model: cfg.model || cfg.provider,
+        model: rankingCfg.model || rankingCfg.provider,
         prompt: "decisions ping (noul question)",
         servedBy: response.model,
         durationMs: trace.span.durationMs,
       });
       return;
     }
-    const provider = buildProvider(cfg, trace);
+    const effectiveCfg = await ensureTextCapableConfig(cfg);
+    const provider = buildProvider(effectiveCfg, trace);
     const t0 = Date.now();
     await generateText({
       model: provider,
@@ -793,7 +854,7 @@ export async function testAIConnection(
         trace.span.durationMs = Date.now() - t0;
         trace.span.outputChars = text.length;
         logAI("testAIConnection", {
-          model: cfg.model || cfg.provider,
+          model: effectiveCfg.model || effectiveCfg.provider,
           prompt: "Reply with the single word: ok",
           usage,
           finishReason,
@@ -1006,6 +1067,8 @@ async function generateDecisionsCandidateTexts(
   genUsage: LanguageModelUsage;
   ranker?: LyricsRankerStageMetrics;
 }> {
+  // TODO(#144): pass { currentModelIsRankingOnly: true } before enabling
+  // RANKING_ENABLED (see the comment on that flag in src/lib/ai-settings.ts).
   const generatorCfg = buildGeneratorConfig(cfg);
   const count = clampCandidateCount(cfg.lyricsCandidateCount);
   const t0 = Date.now();
@@ -1058,7 +1121,7 @@ async function generateDecisionsCandidateTexts(
 
   const unrankedItems = unranked.map((text) => ({ text }));
   const { items: rankedItems, ranker } = await rankByDecisions(
-    cfg,
+    buildRankingConfig(cfg),
     system,
     prompt,
     unrankedItems,
@@ -1142,7 +1205,7 @@ export async function* streamLyricsSuggestion(
     params: { maxOutputTokens: 80, maxRetries: 0 },
   });
 
-  if (cfg.provider === "openrouter" && (await isLyricsModelDecisions(cfg))) {
+  if (isRankingActive(cfg)) {
     yield* streamLyricsSuggestionViaDecisions(
       cfg,
       system,
@@ -1153,7 +1216,10 @@ export async function* streamLyricsSuggestion(
     );
     return;
   }
-  const provider = buildProvider(cfg, trace, { applyLyricsReasoning: true });
+  const effectiveCfg = await ensureTextCapableConfig(cfg);
+  const provider = buildProvider(effectiveCfg, trace, {
+    applyLyricsReasoning: true,
+  });
   const t0 = Date.now();
   let ttftMs: number | null = null;
   try {
@@ -1169,7 +1235,7 @@ export async function* streamLyricsSuggestion(
         trace.span.durationMs = Date.now() - t0;
         trace.span.outputChars = text.length;
         logAI("streamLyricsSuggestion", {
-          model: cfg.model || cfg.provider,
+          model: effectiveCfg.model || effectiveCfg.provider,
           system,
           prompt,
           usage,
@@ -1295,7 +1361,7 @@ export async function generateLyricsLineCandidates(
     },
   });
 
-  if (cfg.provider === "openrouter" && (await isLyricsModelDecisions(cfg))) {
+  if (isRankingActive(cfg)) {
     try {
       const singleLine = options?.singleLine ?? { system, prompt };
       return await generateLyricsLineCandidatesViaDecisions(
@@ -1313,7 +1379,10 @@ export async function generateLyricsLineCandidates(
   }
 
   try {
-    const provider = buildProvider(cfg, trace, { applyLyricsReasoning: true });
+    const effectiveCfg = await ensureTextCapableConfig(cfg);
+    const provider = buildProvider(effectiveCfg, trace, {
+      applyLyricsReasoning: true,
+    });
     const t0 = Date.now();
     const result = await generateObjectLenient({
       provider,
@@ -1330,7 +1399,7 @@ export async function generateLyricsLineCandidates(
     trace.span.candidates = result.object.candidates.length;
     trace.span.outputChars = JSON.stringify(result.object).length;
     logAI("generateLyricsLineCandidates", {
-      model: cfg.model || cfg.provider,
+      model: effectiveCfg.model || effectiveCfg.provider,
       system,
       prompt,
       usage: result.usage,
@@ -1374,6 +1443,8 @@ async function generateNextWordOptionsViaDecisions(
   trace: TraceContext,
 ): Promise<z.infer<typeof nextWordOptionsSchema>> {
   try {
+    // TODO(#144): pass { currentModelIsRankingOnly: true } before enabling
+    // RANKING_ENABLED (see the comment on that flag in src/lib/ai-settings.ts).
     const generatorCfg = buildGeneratorConfig(cfg);
     const t0 = Date.now();
     const provider = buildProvider(generatorCfg, trace, {
@@ -1403,7 +1474,7 @@ async function generateNextWordOptionsViaDecisions(
 
     const unranked = result.object.options;
     const { items: ranked, ranker } = await rankByDecisions(
-      cfg,
+      buildRankingConfig(cfg),
       system,
       prompt,
       unranked,
@@ -1457,7 +1528,7 @@ export async function generateNextWordOptions(
     },
   });
 
-  if (cfg.provider === "openrouter" && (await isLyricsModelDecisions(cfg))) {
+  if (isRankingActive(cfg)) {
     return generateNextWordOptionsViaDecisions(
       cfg,
       system,
@@ -1468,7 +1539,10 @@ export async function generateNextWordOptions(
     );
   }
   try {
-    const provider = buildProvider(cfg, trace, { applyLyricsReasoning: true });
+    const effectiveCfg = await ensureTextCapableConfig(cfg);
+    const provider = buildProvider(effectiveCfg, trace, {
+      applyLyricsReasoning: true,
+    });
     const t0 = Date.now();
     const result = await generateObjectLenient({
       provider,
@@ -1484,7 +1558,7 @@ export async function generateNextWordOptions(
     trace.span.durationMs = durationMs;
     trace.span.outputChars = JSON.stringify(result.object).length;
     logAI("generateNextWordOptions", {
-      model: cfg.model || cfg.provider,
+      model: effectiveCfg.model || effectiveCfg.provider,
       system,
       prompt,
       usage: result.usage,
@@ -1598,6 +1672,8 @@ async function generatePopupSuggestionsViaDecisions(
   trace: TraceContext,
 ): Promise<ResolvedPopupSuggestions> {
   try {
+    // TODO(#144): pass { currentModelIsRankingOnly: true } before enabling
+    // RANKING_ENABLED (see the comment on that flag in src/lib/ai-settings.ts).
     const generatorCfg = buildGeneratorConfig(cfg);
     const t0 = Date.now();
     const provider = buildProvider(generatorCfg, trace, {
@@ -1629,7 +1705,7 @@ async function generatePopupSuggestionsViaDecisions(
     );
     // Rank within the list — the popup shows every suggestion, best first.
     const { items: ranked } = await rankByDecisions(
-      cfg,
+      buildRankingConfig(cfg),
       system,
       prompt,
       allowed,
@@ -1659,7 +1735,7 @@ export async function generatePopupSuggestions(
     params: { maxOutputTokens: 300, maxRetries: 1, schema: "popupSuggestions" },
   });
 
-  if (cfg.provider === "openrouter" && (await isLyricsModelDecisions(cfg))) {
+  if (isRankingActive(cfg)) {
     return generatePopupSuggestionsViaDecisions(
       cfg,
       system,
@@ -1670,7 +1746,10 @@ export async function generatePopupSuggestions(
     );
   }
   try {
-    const provider = buildProvider(cfg, trace, { applyLyricsReasoning: true });
+    const effectiveCfg = await ensureTextCapableConfig(cfg);
+    const provider = buildProvider(effectiveCfg, trace, {
+      applyLyricsReasoning: true,
+    });
     const t0 = Date.now();
     const result = await generateObjectLenient({
       provider,
@@ -1684,7 +1763,7 @@ export async function generatePopupSuggestions(
     trace.span.durationMs = Date.now() - t0;
     trace.span.outputChars = JSON.stringify(result.object).length;
     logAI("generatePopupSuggestions", {
-      model: cfg.model || cfg.provider,
+      model: effectiveCfg.model || effectiveCfg.provider,
       system,
       prompt,
       usage: result.usage,

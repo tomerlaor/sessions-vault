@@ -590,6 +590,22 @@ describe("aiBadgeLabel", () => {
       }),
     ).toBe("AI · Cloud: anthropic/default");
   });
+
+  it("does not say 'model + generator' for a ranking-only model while ranking is off", () => {
+    const label = aiBadgeLabel({
+      provider: "openrouter",
+      apiKey: "",
+      baseUrl: "",
+      model: "typesafe/jev-1.14",
+      lyricsGeneratorModel: "anthropic/claude-haiku-5.5",
+      lyricsDecisionsMode: "on",
+      lyricsRankingEnabled: true,
+      lyricsRankingModel: "typesafe/jev-1.14",
+    });
+    expect(label).toBe("AI · Cloud: openrouter/typesafe/jev-1.14");
+    expect(label).not.toContain("+");
+    expect(label).not.toContain("generator");
+  });
 });
 
 describe("label helpers", () => {

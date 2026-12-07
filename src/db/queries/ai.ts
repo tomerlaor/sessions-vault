@@ -4,6 +4,7 @@ import { backupConfigs } from "../schema";
 import { storeSecret, getSecret, secretExists } from "../../lib/keychain";
 import type { AIConfig, AIFeature, AIProvider } from "../../types";
 import { resolveFeatureConfig } from "../../lib/ai";
+import { migrateAIConfig } from "../../lib/ai-migration";
 
 const AI_CONFIG_ID = "ai";
 
@@ -21,7 +22,7 @@ export async function getAIConfigWithoutKey(): Promise<AIConfig | null> {
   if (!rows[0]) return null;
   try {
     const safe = JSON.parse(rows[0].configJson) as Omit<AIConfig, "apiKey">;
-    return { ...safe, apiKey: "" };
+    return migrateAIConfig({ ...safe, apiKey: "" });
   } catch {
     return null;
   }
@@ -37,7 +38,7 @@ export async function getAIConfig(): Promise<AIConfig | null> {
   try {
     const safe = JSON.parse(rows[0].configJson) as Omit<AIConfig, "apiKey">;
     const apiKey = (await getSecret(aiKeyName(safe.provider))) ?? "";
-    return { ...safe, apiKey };
+    return migrateAIConfig({ ...safe, apiKey });
   } catch {
     return null;
   }

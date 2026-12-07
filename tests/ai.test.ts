@@ -43,6 +43,17 @@ vi.mock("ai", () => ({
   wrapLanguageModel: ({ model }: { model: unknown }) => model,
 }));
 
+// #143: the "OpenRouter decisions pipeline" suite below exercises the
+// ranking/decisions call sites with RANKING_ENABLED flipped on — proving
+// that one-line flip is all it takes (see src/lib/ai-settings.ts). The
+// disabled (real, unmocked) behavior has its own coverage in
+// tests/ai-ranking-gate.test.ts.
+vi.mock("../src/lib/ai-settings", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/lib/ai-settings")>();
+  return { ...actual, RANKING_ENABLED: true };
+});
+
 import {
   streamLyricsSuggestion,
   generateNextWordOptions,
@@ -639,6 +650,11 @@ const orCfg: AIConfig = {
   model: "typesafe/jev-1.14",
   lyricsGeneratorModel: "anthropic/claude-haiku-4.5",
   lyricsCandidateCount: 3,
+  // #143: isRankingActive (src/lib/ai.ts) gates the decisions pipeline on
+  // these fields (plus RANKING_ENABLED, mocked true above) rather than the
+  // pre-#143 lyricsDecisionsMode/pattern-on-`model` mechanism.
+  lyricsRankingEnabled: true,
+  lyricsRankingModel: "typesafe/jev-1.14",
 };
 
 function mockTextResult(text: string) {
@@ -984,14 +1000,21 @@ describe("OpenRouter decisions pipeline (generate, then decide)", () => {
     expect(body.questions.ok.type).toBe("noul");
   });
 
-  it('lyricsDecisionsMode "off" keeps a known decisions model on the plain chat path', async () => {
+  // #143: lyricsRankingEnabled: false (the per-config switch under
+  // Advanced) keeps a config with a ranking model set off the decisions
+  // endpoint even with RANKING_ENABLED itself mocked true above —
+  // ensureTextCapableConfig's existing safety net swaps the ranking-only
+  // model for the generator rather than sending it a chat request.
+  it("lyricsRankingEnabled: false keeps a configured ranking model on the plain chat path", async () => {
     generateTextMock.mockResolvedValueOnce(mockTextResult("plain reply"));
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
 
-    await testAIConnection({ ...orCfg, lyricsDecisionsMode: "off" });
+    await testAIConnection({ ...orCfg, lyricsRankingEnabled: false });
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(generateTextMock).toHaveBeenCalledTimes(1);
+    const usedModel = generateTextMock.mock.calls[0][0].model;
+    expect(usedModel.modelId).toBe("anthropic/claude-haiku-4.5");
   });
 });

@@ -85,6 +85,20 @@ textarea {
   border: none;
   outline: none;
 }
+::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+/* Boxed chrome for AI provider settings fields only. Do not hang this
+   off .notes-area — that class is also used by Lyrics "Song context"
+   and the Drive Client ID/Secret inputs, which must keep the unboxed
+   look they have on dev. */
+input.ai-field,
+textarea.ai-field {
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-m);
+}
 ::selection {
   background: var(--accent);
   color: #000;
