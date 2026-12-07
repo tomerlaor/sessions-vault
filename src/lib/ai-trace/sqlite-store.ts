@@ -17,13 +17,24 @@
 // every destructive operation (clearAll) issues its DELETE/VACUUM
 // statements as independent standalone statements too.
 import type { TraceDb } from "../../db/trace-client";
-import type { AttemptRecord, SpanRecord, TraceStore } from "./types";
+import type {
+  AttemptRecord,
+  OutcomeRecord,
+  SpanRecord,
+  TraceStore,
+} from "./types";
 
 export const RETENTION_DAYS = 30;
 export const RETENTION_MAX_SPANS = 20000;
 export const FLUSH_INTERVAL_MS = 2000;
 export const FLUSH_BATCH_SIZE = 50;
 export const PRUNE_EVERY_N_INSERTS = 500;
+// Outcomes whose span row is gone (typically written after "Clear log"
+// while a suggestion was still on screen) are dropped once they're older
+// than this. A short grace window leaves not-yet-flushed spans time to
+// land, matching the #118 rule that prune must not sweep an outcome
+// whose span is still sitting in the in-memory buffer.
+export const ORPHAN_OUTCOME_GRACE_MS = 60_000;
 
 // SQLite's own bound-parameter ceiling is 32766; MAX_BOUND_PARAMS stays
 // comfortably under that, and MAX_ROWS_PER_INSERT caps how large a single
@@ -109,6 +120,41 @@ function attemptParams(attempt: AttemptRecord): unknown[] {
   ];
 }
 
+const OUTCOME_COLUMNS = `suggestion_id, span_id, candidate_index, outcome, tag, decided_at, latency_to_decision_ms,
+  feedback_mode, surface, trigger, candidate_kind`;
+const OUTCOME_COLUMN_COUNT = 11;
+// Upsert (T3, #91): a tag chosen after the initial "rejected" decision (or
+// any other re-write for the same suggestion_id) lands on the same row
+// instead of a duplicate. span_id/candidate_index never change for a given
+// suggestion_id, so only the decision-ish columns are re-set on conflict.
+// (A tag upgrades a "dismissed" row to "rejected" with the same decided_at
+// and latency; the show-time context columns are re-sent unchanged.)
+const OUTCOME_UPSERT_CLAUSE = `ON CONFLICT(suggestion_id) DO UPDATE SET
+  outcome = excluded.outcome,
+  tag = excluded.tag,
+  decided_at = excluded.decided_at,
+  latency_to_decision_ms = excluded.latency_to_decision_ms,
+  feedback_mode = excluded.feedback_mode,
+  surface = excluded.surface,
+  trigger = excluded.trigger,
+  candidate_kind = excluded.candidate_kind`;
+
+function outcomeParams(outcome: OutcomeRecord): unknown[] {
+  return [
+    outcome.suggestionId,
+    outcome.spanId,
+    outcome.candidateIndex,
+    outcome.outcome,
+    n(outcome.tag),
+    outcome.decidedAt,
+    n(outcome.latencyToDecisionMs),
+    n(outcome.feedbackMode),
+    n(outcome.surface),
+    n(outcome.trigger),
+    n(outcome.candidateKind),
+  ];
+}
+
 // How many rows of a given column width fit in one multi-row INSERT:
 // whichever of MAX_ROWS_PER_INSERT or the bound-parameter budget is
 // smaller once divided by the column count (H2, #118).
@@ -131,10 +177,13 @@ function buildMultiRowInsertSql(
   columns: string,
   columnCount: number,
   rowCount: number,
+  conflictClause = "",
 ): string {
   const rowPlaceholder = `(${Array(columnCount).fill("?").join(",")})`;
   const values = Array(rowCount).fill(rowPlaceholder).join(",");
-  return `INSERT INTO ${table} (${columns}) VALUES ${values}`;
+  return `INSERT INTO ${table} (${columns}) VALUES ${values}${
+    conflictClause ? ` ${conflictClause}` : ""
+  }`;
 }
 
 // Deletes children (ai_attempts/ai_outcomes) by a set-based "span_id is one
@@ -164,6 +213,7 @@ interface Buffered<T> {
 export class SqliteTraceStore implements TraceStore {
   private spanBuffer: Buffered<SpanRecord>[] = [];
   private attemptBuffer: Buffered<AttemptRecord>[] = [];
+  private outcomeBuffer: Buffered<OutcomeRecord>[] = [];
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private insertsSincePrune = 0;
   private errorCount = 0;
@@ -239,6 +289,11 @@ export class SqliteTraceStore implements TraceStore {
     this.flushIfBatchFull();
   }
 
+  private pushOutcome(outcome: OutcomeRecord, generation: number): void {
+    this.outcomeBuffer.push({ record: outcome, generation });
+    this.flushIfBatchFull();
+  }
+
   write(span: SpanRecord): void {
     if (!this.enabled) return;
     this.pushSpan(span, this._generation);
@@ -247,6 +302,14 @@ export class SqliteTraceStore implements TraceStore {
   writeAttempt(attempt: AttemptRecord): void {
     if (!this.enabled) return;
     this.pushAttempt(attempt, this._generation);
+  }
+
+  // Best-effort, batched like write()/writeAttempt() (T3, #91) — upserted
+  // at flush time (OUTCOME_UPSERT_CLAUSE) so a later tag update lands on
+  // the same suggestion_id row instead of a duplicate.
+  writeOutcome(outcome: OutcomeRecord): void {
+    if (!this.enabled) return;
+    this.pushOutcome(outcome, this._generation);
   }
 
   // Returns a TraceStore whose generation is captured *now*, at call start
@@ -268,6 +331,10 @@ export class SqliteTraceStore implements TraceStore {
         if (!this.enabled || gen !== this._generation) return;
         this.pushAttempt(attempt, gen);
       },
+      writeOutcome: (outcome: OutcomeRecord) => {
+        if (!this.enabled || gen !== this._generation) return;
+        this.pushOutcome(outcome, gen);
+      },
       flush: () => this.flush(),
       isActive: () => this.enabled && gen === this._generation,
     };
@@ -275,7 +342,9 @@ export class SqliteTraceStore implements TraceStore {
 
   private flushIfBatchFull(): void {
     if (
-      this.spanBuffer.length + this.attemptBuffer.length >=
+      this.spanBuffer.length +
+        this.attemptBuffer.length +
+        this.outcomeBuffer.length >=
       FLUSH_BATCH_SIZE
     ) {
       void this.flush();
@@ -317,6 +386,7 @@ export class SqliteTraceStore implements TraceStore {
     columns: string,
     columnCount: number,
     toParams: (record: T) => unknown[],
+    conflictClause = "",
   ): Promise<boolean> {
     for (const slice of chunkArray(records, rowsPerChunk(columnCount))) {
       if (!this.enabled || this._generation !== gen) return true;
@@ -325,6 +395,7 @@ export class SqliteTraceStore implements TraceStore {
         columns,
         columnCount,
         slice.length,
+        conflictClause,
       );
       const params = slice.flatMap(toParams);
       try {
@@ -339,7 +410,11 @@ export class SqliteTraceStore implements TraceStore {
 
   async flush(): Promise<void> {
     return this.withLock(async () => {
-      if (this.spanBuffer.length === 0 && this.attemptBuffer.length === 0) {
+      if (
+        this.spanBuffer.length === 0 &&
+        this.attemptBuffer.length === 0 &&
+        this.outcomeBuffer.length === 0
+      ) {
         return;
       }
       // Filter the whole snapshot ONCE, synchronously, right here (H2,
@@ -352,8 +427,10 @@ export class SqliteTraceStore implements TraceStore {
       const liveAtStart = this.enabled;
       const bufferedSpans = this.spanBuffer;
       const bufferedAttempts = this.attemptBuffer;
+      const bufferedOutcomes = this.outcomeBuffer;
       this.spanBuffer = [];
       this.attemptBuffer = [];
+      this.outcomeBuffer = [];
       const spans = liveAtStart
         ? bufferedSpans.filter((b) => b.generation === gen).map((b) => b.record)
         : [];
@@ -362,18 +439,32 @@ export class SqliteTraceStore implements TraceStore {
             .filter((b) => b.generation === gen)
             .map((b) => b.record)
         : [];
-      if (spans.length === 0 && attempts.length === 0) return;
+      const outcomes = liveAtStart
+        ? bufferedOutcomes
+            .filter((b) => b.generation === gen)
+            .map((b) => b.record)
+        : [];
+      if (
+        spans.length === 0 &&
+        attempts.length === 0 &&
+        outcomes.length === 0
+      ) {
+        return;
+      }
       let db: TraceDb;
       try {
         db = await this.getDb();
       } catch (err) {
-        this.errorCount += spans.length + attempts.length;
+        this.errorCount += spans.length + attempts.length + outcomes.length;
         devWarn("[ai-trace] flush failed; records dropped", err);
         return;
       }
-      // Spans before attempts (nit, #118): attempts reference span_id, so
-      // writing spans first keeps a reader of the table never seeing an
-      // attempt whose span row doesn't exist yet.
+      // Spans before attempts before outcomes (nit, #118): attempts
+      // reference span_id, so writing spans first keeps a reader of the
+      // table never seeing an attempt whose span row doesn't exist yet.
+      // Outcomes have no FK to ai_spans at all (a suggestion's outcome can
+      // land before its span is flushed), so their ordering here is just
+      // "last" for consistency, not a correctness requirement.
       const stoppedAtSpans = await this.writeChunks(
         db,
         spans,
@@ -383,8 +474,9 @@ export class SqliteTraceStore implements TraceStore {
         SPAN_COLUMN_COUNT,
         spanParams,
       );
+      let stoppedAtAttempts = false;
       if (!stoppedAtSpans) {
-        await this.writeChunks(
+        stoppedAtAttempts = await this.writeChunks(
           db,
           attempts,
           gen,
@@ -392,6 +484,18 @@ export class SqliteTraceStore implements TraceStore {
           ATTEMPT_COLUMNS,
           ATTEMPT_COLUMN_COUNT,
           attemptParams,
+        );
+      }
+      if (!stoppedAtSpans && !stoppedAtAttempts) {
+        await this.writeChunks(
+          db,
+          outcomes,
+          gen,
+          "ai_outcomes",
+          OUTCOME_COLUMNS,
+          OUTCOME_COLUMN_COUNT,
+          outcomeParams,
+          OUTCOME_UPSERT_CLAUSE,
         );
       }
       // Spans only (nit, #118): pruning is driven by RETENTION_MAX_SPANS, a
@@ -447,23 +551,33 @@ export class SqliteTraceStore implements TraceStore {
         `${DOOMED_SPAN_IDS_SQL} LIMIT 1`,
         params,
       );
-      if (probe.length === 0) return;
+      if (probe.length > 0) {
+        await this.trySecureDelete(db);
+        // Children first, while ai_spans still holds the rows the subquery
+        // needs to identify them; ai_spans itself last.
+        await db.execute(
+          `DELETE FROM ai_attempts WHERE span_id IN (${DOOMED_SPAN_IDS_SQL})`,
+          params,
+        );
+        await db.execute(
+          `DELETE FROM ai_outcomes WHERE span_id IN (${DOOMED_SPAN_IDS_SQL})`,
+          params,
+        );
+        await db.execute(
+          `DELETE FROM ai_spans WHERE started_at < ? OR span_id IN (
+             SELECT span_id FROM ai_spans ORDER BY started_at DESC LIMIT -1 OFFSET ?
+           )`,
+          params,
+        );
+      }
+      // Always also drop leftover outcomes whose span is gone and are
+      // older than the grace window (Clear log while a suggestion was
+      // still on screen). Fresh spannless outcomes — span still in the
+      // buffer — are left alone, same as orphan attempts (#118).
       await this.trySecureDelete(db);
-      // Children first, while ai_spans still holds the rows the subquery
-      // needs to identify them; ai_spans itself last.
       await db.execute(
-        `DELETE FROM ai_attempts WHERE span_id IN (${DOOMED_SPAN_IDS_SQL})`,
-        params,
-      );
-      await db.execute(
-        `DELETE FROM ai_outcomes WHERE span_id IN (${DOOMED_SPAN_IDS_SQL})`,
-        params,
-      );
-      await db.execute(
-        `DELETE FROM ai_spans WHERE started_at < ? OR span_id IN (
-           SELECT span_id FROM ai_spans ORDER BY started_at DESC LIMIT -1 OFFSET ?
-         )`,
-        params,
+        `DELETE FROM ai_outcomes WHERE span_id NOT IN (SELECT span_id FROM ai_spans) AND decided_at < ?`,
+        [Date.now() - ORPHAN_OUTCOME_GRACE_MS],
       );
       // auto_vacuum=INCREMENTAL (set at migration time) means this reclaims
       // the pages the deletes above just freed without a full VACUUM (M2,
@@ -509,6 +623,7 @@ export class SqliteTraceStore implements TraceStore {
     this.bumpGeneration();
     this.spanBuffer = [];
     this.attemptBuffer = [];
+    this.outcomeBuffer = [];
     return this.withLock(async () => {
       let deletesOk = false;
       let vacuumOk = false;

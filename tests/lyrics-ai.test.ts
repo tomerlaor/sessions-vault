@@ -2537,6 +2537,45 @@ describe("keydownAction", () => {
       "dismiss",
     );
   });
+
+  it("navigation keys and non-editing Ctrl/Cmd chords 'clear' without counting as a dismissal (T3 review)", () => {
+    const base = {
+      code: "",
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+    };
+    const ctx = { hasSuggestion: true, cycled: false };
+    for (const key of [
+      "ArrowLeft",
+      "ArrowRight",
+      "ArrowUp",
+      "ArrowDown",
+      "Home",
+      "End",
+      "PageUp",
+      "PageDown",
+    ]) {
+      expect(keydownAction({ ...base, key }, ctx)).toBe("clear");
+    }
+    expect(keydownAction({ ...base, key: "c", metaKey: true }, ctx)).toBe(
+      "clear",
+    );
+    expect(keydownAction({ ...base, key: "a", ctrlKey: true }, ctx)).toBe(
+      "clear",
+    );
+    // Editing chords and ordinary typing remain real dismissals.
+    expect(keydownAction({ ...base, key: "v", metaKey: true }, ctx)).toBe(
+      "dismiss",
+    );
+    expect(keydownAction({ ...base, key: "z", ctrlKey: true }, ctx)).toBe(
+      "dismiss",
+    );
+    expect(keydownAction({ ...base, key: "Backspace" }, ctx)).toBe("dismiss");
+    expect(keydownAction({ ...base, key: "Escape" }, ctx)).toBe("dismiss");
+    expect(keydownAction({ ...base, key: "Enter" }, ctx)).toBe("dismiss");
+  });
 });
 
 describe("lyricsCycleDirection", () => {

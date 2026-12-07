@@ -1651,7 +1651,38 @@ export function lyricsCycleDirection(e: {
 // textarea, and on Windows/Linux, bare Alt+] normally inserts nothing, so
 // dismissing a real suggestion just because cycling had nothing to do
 // surprises the writer with no character typed either.
-export type LyricsKeydownOutcome = "ignore" | "accept" | "cycle" | "dismiss";
+//
+// T3 (#91 review): "dismiss" is a deliberate move-on — Esc or a keystroke that
+// types/edits — and is logged as a dismissal. Navigation keys (arrows, Home/
+// End/PageUp/PageDown) and non-editing Ctrl/Cmd chords (copy, select-all,
+// find...) still take the stale suggestion off screen ("clear", same as
+// before) but are NOT a decision about the suggestion, so nothing is logged
+// as a dismissal or a style rejection; it resolves as "superseded".
+export type LyricsKeydownOutcome =
+  "ignore" | "accept" | "cycle" | "dismiss" | "clear";
+
+const NAVIGATION_KEYS = new Set([
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
+
+// Ctrl/Cmd + a single letter that does NOT edit the text (paste, cut, undo,
+// redo do).
+function isNonEditingChord(e: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+}): boolean {
+  if (!e.ctrlKey && !e.metaKey) return false;
+  if (e.key.length !== 1) return false;
+  return !"vxzy".includes(e.key.toLowerCase());
+}
 
 export function keydownAction(
   e: {
@@ -1667,6 +1698,7 @@ export function keydownAction(
   if (isModifierOnlyKey(e.key)) return "ignore";
   if (e.key === "Tab") return ctx.hasSuggestion ? "accept" : "ignore";
   if (lyricsCycleDirection(e) !== 0) return ctx.cycled ? "cycle" : "ignore";
+  if (NAVIGATION_KEYS.has(e.key) || isNonEditingChord(e)) return "clear";
   return "dismiss";
 }
 

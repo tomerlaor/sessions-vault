@@ -579,6 +579,11 @@ function LyricsTab(
                   case "dismiss":
                     overlayRef.current?.dismissSuggestion();
                     return;
+                  case "clear":
+                    // Cursor movement / a non-editing chord: take the stale
+                    // suggestion down without logging a dismissal.
+                    overlayRef.current?.clearSuggestion();
+                    return;
                 }
               }}
             />
