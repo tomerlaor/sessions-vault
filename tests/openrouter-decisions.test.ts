@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import {
   OPENROUTER_DECISIONS_URL,
   isDecisionsModelId,
+  isRankingOnlyModel,
   resolveIsDecisionsModel,
   callOpenRouterDecisions,
   rankLyricCandidates,
@@ -49,6 +50,16 @@ describe("isDecisionsModelId", () => {
 
   it("returns false for an empty id", () => {
     expect(isDecisionsModelId("")).toBe(false);
+  });
+});
+
+// #143: the Settings UI and migration call this under a name that says
+// what it means there — a model that can only rank, never write.
+describe("isRankingOnlyModel", () => {
+  it("is the same check as isDecisionsModelId", () => {
+    expect(isRankingOnlyModel).toBe(isDecisionsModelId);
+    expect(isRankingOnlyModel("typesafe/jev-router")).toBe(true);
+    expect(isRankingOnlyModel("anthropic/claude-haiku-5.5")).toBe(false);
   });
 });
 

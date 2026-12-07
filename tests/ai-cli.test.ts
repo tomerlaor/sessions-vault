@@ -23,4 +23,15 @@ describe("ai-cli --reasoning", () => {
     const { buildConfig } = await import("../scripts/ai-cli");
     expect(buildConfig().lyricsReasoning).toBe("off");
   });
+
+  // #143: candidates everywhere moved from 2-8 to 2-3 (#141); the ranking
+  // fields mirror --decisions/--model so isRankingActive (src/lib/ai.ts)
+  // can drive the same --decisions flow once RANKING_ENABLED is flipped on.
+  it("buildConfig defaults candidates to 3 and leaves ranking off for a plain model", async () => {
+    const { buildConfig } = await import("../scripts/ai-cli");
+    const cfg = buildConfig();
+    expect(cfg.lyricsCandidateCount).toBe(3);
+    expect(cfg.lyricsRankingEnabled).toBe(false);
+    expect(cfg.lyricsRankingModel).toBeUndefined();
+  });
 });
