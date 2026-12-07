@@ -219,7 +219,7 @@ export default function AIProviderSection({
       )}
       <input
         id={opts.id}
-        className="notes-area"
+        className="notes-area ai-field"
         list={modelOptions ? `${opts.id}-list` : undefined}
         placeholder={opts.emptyPlaceholder}
         value={opts.value}
@@ -324,7 +324,7 @@ export default function AIProviderSection({
                 <FieldLabel htmlFor="ai-provider-key">API key</FieldLabel>
                 <input
                   id="ai-provider-key"
-                  className="notes-area"
+                  className="notes-area ai-field"
                   type="password"
                   autoFocus={replacingKey}
                   placeholder={
@@ -358,7 +358,7 @@ export default function AIProviderSection({
             <FieldLabel htmlFor="ai-provider-server">Server address</FieldLabel>
             <input
               id="ai-provider-server"
-              className="notes-area"
+              className="notes-area ai-field"
               placeholder={defaultBaseUrl}
               value={cfg.baseUrl}
               onChange={(e) => saveCfg({ ...cfg, baseUrl: e.target.value })}
@@ -645,7 +645,7 @@ export default function AIProviderSection({
                         type="number"
                         min={MIN_LYRICS_CANDIDATE_COUNT}
                         max={MAX_LYRICS_CANDIDATE_COUNT}
-                        className="notes-area"
+                        className="notes-area ai-field"
                         value={
                           cfg.lyricsCandidateCount ??
                           DEFAULT_LYRICS_CANDIDATE_COUNT

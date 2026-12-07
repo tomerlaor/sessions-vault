@@ -74,7 +74,7 @@ export function OpenRouterModelPicker({
     <div ref={rootRef} style={{ position: "relative" }}>
       <input
         id={id}
-        className="notes-area"
+        className="notes-area ai-field"
         placeholder={
           placeholder ??
           (loadFailed

@@ -854,7 +854,7 @@ export async function testAIConnection(
         trace.span.durationMs = Date.now() - t0;
         trace.span.outputChars = text.length;
         logAI("testAIConnection", {
-          model: cfg.model || cfg.provider,
+          model: effectiveCfg.model || effectiveCfg.provider,
           prompt: "Reply with the single word: ok",
           usage,
           finishReason,
@@ -1067,6 +1067,8 @@ async function generateDecisionsCandidateTexts(
   genUsage: LanguageModelUsage;
   ranker?: LyricsRankerStageMetrics;
 }> {
+  // TODO(#144): pass { currentModelIsRankingOnly: true } before enabling
+  // RANKING_ENABLED (see the comment on that flag in src/lib/ai-settings.ts).
   const generatorCfg = buildGeneratorConfig(cfg);
   const count = clampCandidateCount(cfg.lyricsCandidateCount);
   const t0 = Date.now();
@@ -1233,7 +1235,7 @@ export async function* streamLyricsSuggestion(
         trace.span.durationMs = Date.now() - t0;
         trace.span.outputChars = text.length;
         logAI("streamLyricsSuggestion", {
-          model: cfg.model || cfg.provider,
+          model: effectiveCfg.model || effectiveCfg.provider,
           system,
           prompt,
           usage,
@@ -1397,7 +1399,7 @@ export async function generateLyricsLineCandidates(
     trace.span.candidates = result.object.candidates.length;
     trace.span.outputChars = JSON.stringify(result.object).length;
     logAI("generateLyricsLineCandidates", {
-      model: cfg.model || cfg.provider,
+      model: effectiveCfg.model || effectiveCfg.provider,
       system,
       prompt,
       usage: result.usage,
@@ -1441,6 +1443,8 @@ async function generateNextWordOptionsViaDecisions(
   trace: TraceContext,
 ): Promise<z.infer<typeof nextWordOptionsSchema>> {
   try {
+    // TODO(#144): pass { currentModelIsRankingOnly: true } before enabling
+    // RANKING_ENABLED (see the comment on that flag in src/lib/ai-settings.ts).
     const generatorCfg = buildGeneratorConfig(cfg);
     const t0 = Date.now();
     const provider = buildProvider(generatorCfg, trace, {
@@ -1554,7 +1558,7 @@ export async function generateNextWordOptions(
     trace.span.durationMs = durationMs;
     trace.span.outputChars = JSON.stringify(result.object).length;
     logAI("generateNextWordOptions", {
-      model: cfg.model || cfg.provider,
+      model: effectiveCfg.model || effectiveCfg.provider,
       system,
       prompt,
       usage: result.usage,
@@ -1668,6 +1672,8 @@ async function generatePopupSuggestionsViaDecisions(
   trace: TraceContext,
 ): Promise<ResolvedPopupSuggestions> {
   try {
+    // TODO(#144): pass { currentModelIsRankingOnly: true } before enabling
+    // RANKING_ENABLED (see the comment on that flag in src/lib/ai-settings.ts).
     const generatorCfg = buildGeneratorConfig(cfg);
     const t0 = Date.now();
     const provider = buildProvider(generatorCfg, trace, {
@@ -1757,7 +1763,7 @@ export async function generatePopupSuggestions(
     trace.span.durationMs = Date.now() - t0;
     trace.span.outputChars = JSON.stringify(result.object).length;
     logAI("generatePopupSuggestions", {
-      model: cfg.model || cfg.provider,
+      model: effectiveCfg.model || effectiveCfg.provider,
       system,
       prompt,
       usage: result.usage,

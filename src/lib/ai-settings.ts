@@ -8,6 +8,15 @@
 // flipping this one line to `true` (plus removing the "disabled" styling in
 // SettingsModal's Advanced section) is meant to be the whole change needed
 // to turn it back on.
+//
+// TODO(#144): before flipping this to true, pass `{ currentModelIsRankingOnly:
+// true }` to the ranking-path `buildGeneratorConfig` calls in src/lib/ai.ts
+// (generateDecisionsCandidateTexts, generateNextWordOptionsViaDecisions,
+// generatePopupSuggestionsViaDecisions — currently around lines 1070, 1444,
+// and 1671). Without that, a catalog-only ranking id left in `cfg.model`
+// would be used as the writer once ranking is on. The standard
+// (flag-off) path already passes the flag via ensureTextCapableConfig.
+// Do not change those call sites until this flag is enabled.
 export const RANKING_ENABLED = false;
 
 // Plain Haiku 5.5, reasoning off (Tomer's decision on #143) — the model a
