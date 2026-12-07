@@ -52,6 +52,32 @@ describe("sanitizeLyricsOutput", () => {
     );
   });
 
+  it("strips a wrapping pair of backticks (R5)", () => {
+    expect(sanitizeLyricsOutput("`Walking into tomorrow`", "next_line")).toBe(
+      "Walking into tomorrow",
+    );
+  });
+
+  it("does not strip a backtick that isn't a matched wrapping pair", () => {
+    const line = "`Stop,` she said, `don't go`";
+    expect(sanitizeLyricsOutput(line, "next_line")).toBe(line);
+  });
+
+  it("never treats a lone Hebrew gershayim/geresh (abbreviation marks) as a wrapping quote (R5)", () => {
+    // ״ (gershayim, U+05F4) and ׳ (geresh, U+05F3) mark Hebrew acronyms and
+    // abbreviations (ח״כ "Knesset member", רח' "street") — neither
+    // character is a wrapping-quote pair here (gershayim only strips when
+    // it's literally the FIRST *and* LAST character of the whole line, as
+    // tested above; geresh isn't in the quote-pair list at all), so a line
+    // that merely contains one mid-word must survive completely untouched.
+    expect(sanitizeLyricsOutput("ח״כ בדרך לבית", "next_line")).toBe(
+      "ח״כ בדרך לבית",
+    );
+    expect(sanitizeLyricsOutput("ברחוב רח׳ הרצל", "next_line")).toBe(
+      "ברחוב רח׳ הרצל",
+    );
+  });
+
   it("never strips a single quote/apostrophe, even when it wraps the line", () => {
     // Per the code review: apostrophes are overwhelmingly real lyrics
     // content ("'Cause...", "leavin'", "'s gone", " 'til"), not a wrapping

@@ -1,4 +1,4 @@
-import { eq, desc, and, isNull, sql } from "drizzle-orm";
+import { eq, desc, and, isNull, isNotNull, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { getDb } from "../client";
 import { lyricStyleEvents, lyricStyleProfile, backupConfigs } from "../schema";
@@ -48,6 +48,9 @@ export async function logStyleEvent(event: {
   mode: LyricSuggestionMode;
   accepted: boolean;
   tag: LyricRejectionTag | null;
+  // The ai_spans row that produced this suggestion, or null when tracing
+  // was off (or had no span id) at the time (T3, #91).
+  spanId: string | null;
 }): Promise<string> {
   const db = await getDb();
   const id = nanoid();
@@ -58,9 +61,21 @@ export async function logStyleEvent(event: {
     mode: event.mode,
     accepted: event.accepted ? 1 : 0,
     tag: event.tag ?? null,
+    spanId: event.spanId,
     createdAt: Math.floor(Date.now() / 1000),
   });
   return id;
+}
+
+// Called when the opt-in AI activity log is cleared or turned off, so
+// lyric_style_events.span_id does not keep pointing at span rows that
+// no longer exist (the Settings copy promises the log is deleted).
+export async function clearStyleEventSpanIds(): Promise<void> {
+  const db = await getDb();
+  await db
+    .update(lyricStyleEvents)
+    .set({ spanId: null })
+    .where(isNotNull(lyricStyleEvents.spanId));
 }
 
 export async function updateEventTag(

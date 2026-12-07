@@ -6,7 +6,7 @@
 // `sqlite:` URL, which resolves relative to Tauri's app *config* dir — not
 // the app data dir — so "sqlite:ai-traces.db" ends up at
 // `<app_config_dir>/ai-traces.db`. Schema matches llm-tracing-plan.md §3.2
-// exactly; no prompt/output text columns here — debug capture (T7) will
+// (plus the T3 ai_outcomes context columns); see docs/ai-activity-log.md. No prompt/output text columns here — debug capture (T7) will
 // add its own `ai_payloads` table behind a separate opt-in, and this PR
 // does not create it.
 import Database from "@tauri-apps/plugin-sql";
@@ -115,10 +115,29 @@ export async function runMigrations(raw: TraceDb): Promise<void> {
     outcome TEXT NOT NULL,
     tag TEXT,
     decided_at INTEGER NOT NULL,
-    latency_to_decision_ms INTEGER
+    latency_to_decision_ms INTEGER,
+    feedback_mode TEXT,
+    surface TEXT,
+    trigger TEXT,
+    candidate_kind TEXT
   )`,
     [],
   );
+  // T3 (#91) review: analysis columns added to ai_outcomes after T2 first
+  // created the table, WITHOUT bumping SCHEMA_VERSION (no consumer reads the
+  // version yet). Each is added only if PRAGMA table_info says it is
+  // missing, so a different plugin-sql error message can never abort the
+  // migrations that follow.
+  const outcomeCols = await raw.select<{ name: string }[]>(
+    `PRAGMA table_info(ai_outcomes)`,
+    [],
+  );
+  const have = new Set((outcomeCols ?? []).map((c) => c.name));
+  for (const col of ["feedback_mode", "surface", "trigger", "candidate_kind"]) {
+    if (!have.has(col)) {
+      await raw.execute(`ALTER TABLE ai_outcomes ADD COLUMN ${col} TEXT`, []);
+    }
+  }
 
   // ai_payloads (debug capture, T7) is a separate, not-yet-built opt-in —
   // drop it in case an earlier dev build of this branch already created

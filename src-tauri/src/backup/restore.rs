@@ -1,3 +1,4 @@
+use super::limits;
 use super::manifest::Manifest;
 use super::HashingReader;
 use sha2::{Digest, Sha256};
@@ -65,15 +66,64 @@ pub fn safe_extract_path(base: &Path, entry_name: &str) -> Result<PathBuf, Strin
     Ok(joined)
 }
 
+/// Caps `manifest.json` at `limits::MAX_MANIFEST_BYTES` (#117 M2) rather
+/// than trusting whatever size the archive claims: a hostile or corrupt zip
+/// could otherwise inflate an arbitrarily large manifest into memory before
+/// it's even parsed.
 fn read_manifest(zip: &mut ZipArchive<File>) -> Result<Manifest, String> {
     let mut entry = zip
         .by_name("manifest.json")
         .map_err(|e| format!("manifest.json: {e}"))?;
-    let mut buf = String::new();
-    entry
-        .read_to_string(&mut buf)
-        .map_err(|e| format!("manifest.json: {e}"))?;
-    serde_json::from_str(&buf).map_err(|e| format!("manifest.json: {e}"))
+
+    let mut buf = Vec::new();
+    {
+        let mut limited = (&mut entry).take(limits::MAX_MANIFEST_BYTES);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("manifest.json: {e}"))?;
+    }
+    if buf.len() as u64 >= limits::MAX_MANIFEST_BYTES {
+        // Hit the cap exactly — check whether there's more data left
+        // unread, rather than silently truncating and trying to parse it.
+        let mut probe = [0u8; 1];
+        if matches!(entry.read(&mut probe), Ok(n) if n > 0) {
+            return Err(format!(
+                "manifest.json exceeds the {}-byte limit (#117 M2)",
+                limits::MAX_MANIFEST_BYTES
+            ));
+        }
+    }
+
+    let manifest: Manifest =
+        serde_json::from_slice(&buf).map_err(|e| format!("manifest.json: {e}"))?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+/// Rejects a manifest whose entry count or total declared uncompressed
+/// size exceeds the #117 M2 caps, before any entry is extracted or
+/// verified.
+fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+    if manifest.files.len() > limits::MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "manifest lists {} entries, exceeding the {}-entry limit (#117 M2)",
+            manifest.files.len(),
+            limits::MAX_ARCHIVE_ENTRIES
+        ));
+    }
+    let mut total: u64 = 0;
+    for file in &manifest.files {
+        total = total
+            .checked_add(file.size_bytes)
+            .ok_or_else(|| "manifest total uncompressed size overflows (#117 M2)".to_string())?;
+        if total > limits::MAX_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(format!(
+                "manifest total uncompressed size exceeds the {}-byte limit (#117 M2)",
+                limits::MAX_TOTAL_UNCOMPRESSED_BYTES
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn open_zip(zip_path: &Path) -> Result<ZipArchive<File>, String> {
@@ -129,21 +179,35 @@ pub fn verify_archive(zip_path: &Path) -> Result<VerifyReport, String> {
             }
         };
 
+        // Never hash more than the manifest's own claimed size for this
+        // entry (#117 M2) — an entry whose real zip stream is longer than
+        // that is corrupt/tampered, not something to keep reading forever.
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 65536];
         let mut read_err = false;
-        loop {
-            match zf.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => hasher.update(&buf[..n]),
-                Err(_) => {
-                    read_err = true;
-                    break;
+        let mut total_read: u64 = 0;
+        {
+            let mut limited = (&mut zf).take(entry.size_bytes);
+            loop {
+                match limited.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        total_read += n as u64;
+                    }
+                    Err(_) => {
+                        read_err = true;
+                        break;
+                    }
                 }
             }
         }
+        let oversized = !read_err && total_read >= entry.size_bytes && {
+            let mut probe = [0u8; 1];
+            matches!(zf.read(&mut probe), Ok(n) if n > 0)
+        };
 
-        if read_err {
+        if read_err || oversized {
             corrupt_count += 1;
             files.push(result("corrupt", None));
             continue;
@@ -304,9 +368,18 @@ pub fn restore_archive(
             }
         };
 
-        let mut hashing = HashingReader::new(&mut zf);
+        // Never write more than the manifest's own claimed size for this
+        // entry (#117 M2) — `take` bounds the copy, and the leftover-data
+        // probe below catches an entry whose real zip stream is longer
+        // than that instead of silently stopping partway through it.
         let mut sink = out_file;
-        let (status, status_path, detail) = match std::io::copy(&mut hashing, &mut sink) {
+        let copy_result = {
+            let mut limited = (&mut zf).take(entry.size_bytes);
+            let mut hashing = HashingReader::new(&mut limited);
+            std::io::copy(&mut hashing, &mut sink).map(|n| (n, hashing.finish()))
+        };
+
+        let (status, status_path, detail) = match copy_result {
             Err(e) => {
                 // Close the handle before removing: Windows refuses to delete
                 // a file that's still open, which would leave the partial file.
@@ -314,20 +387,35 @@ pub fn restore_archive(
                 let _ = std::fs::remove_file(&target);
                 ("error", None, Some(format!("write failed: {e}")))
             }
-            Ok(_) => {
-                let actual = hashing.finish();
-                match sink.sync_all() {
-                    Err(e) => {
-                        drop(sink);
-                        let _ = std::fs::remove_file(&target);
-                        ("error", None, Some(format!("sync failed: {e}")))
+            Ok((bytes_copied, actual)) => {
+                let mut probe = [0u8; 1];
+                let oversized = bytes_copied >= entry.size_bytes
+                    && matches!(zf.read(&mut probe), Ok(n) if n > 0);
+                if oversized {
+                    drop(sink);
+                    let _ = std::fs::remove_file(&target);
+                    (
+                        "error",
+                        None,
+                        Some(format!(
+                            "archive entry exceeds its manifest size_bytes ({})",
+                            entry.size_bytes
+                        )),
+                    )
+                } else {
+                    match sink.sync_all() {
+                        Err(e) => {
+                            drop(sink);
+                            let _ = std::fs::remove_file(&target);
+                            ("error", None, Some(format!("sync failed: {e}")))
+                        }
+                        Ok(()) if actual == entry.sha256 => ("ok", restored_path, None),
+                        Ok(()) => (
+                            "mismatch",
+                            restored_path,
+                            Some(format!("expected sha256 {}, got {actual}", entry.sha256)),
+                        ),
                     }
-                    Ok(()) if actual == entry.sha256 => ("ok", restored_path, None),
-                    Ok(()) => (
-                        "mismatch",
-                        restored_path,
-                        Some(format!("expected sha256 {}, got {actual}", entry.sha256)),
-                    ),
                 }
             }
         };
@@ -775,5 +863,172 @@ mod tests {
         assert_eq!(entry.status, "error");
         assert!(entry.restored_path.is_none());
         assert!(entry.detail.is_some());
+    }
+
+    // ── #117 M2: manifest / entry / total size caps ─────────────────────────
+
+    fn write_manifest_only_zip(zip_path: &Path, manifest_json: &str) {
+        let file = File::create(zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(manifest_json.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn rejects_a_manifest_over_the_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("huge-manifest.zip");
+        // A valid manifest with an extra (ignored) field padded well past
+        // the 16 MiB cap — proves the error is about size, not malformed
+        // JSON.
+        let padding = "x".repeat((limits::MAX_MANIFEST_BYTES as usize) + 1024);
+        let manifest_json = format!(
+            r#"{{"schema":1,"project":{{"id":"p","title":"t","alsPath":"a"}},"createdAt":0,"appVersion":"0","files":[],"missing":[],"padding":"{padding}"}}"#
+        );
+        write_manifest_only_zip(&zip_path, &manifest_json);
+
+        let err = verify_archive(&zip_path).unwrap_err();
+        assert!(err.contains("manifest.json"), "unexpected error: {err}");
+
+        let err =
+            restore_archive(&zip_path, &dir.path().join("restored"), |_, _, _| {}).unwrap_err();
+        assert!(err.contains("manifest.json"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_a_manifest_with_too_many_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("too-many-entries.zip");
+        let entry_json = r#"{"archivePath":"a","originalPath":"/a","stage":null,"exportType":null,"versionLabel":null,"isFinal":false,"sizeBytes":0,"sha256":"a","mtime":0}"#;
+        let files_json = vec![entry_json; limits::MAX_ARCHIVE_ENTRIES + 1].join(",");
+        let manifest_json = format!(
+            r#"{{"schema":1,"project":{{"id":"p","title":"t","alsPath":"a"}},"createdAt":0,"appVersion":"0","files":[{files_json}],"missing":[]}}"#
+        );
+        write_manifest_only_zip(&zip_path, &manifest_json);
+
+        let err = verify_archive(&zip_path).unwrap_err();
+        assert!(err.contains("entries"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_a_manifest_whose_total_size_exceeds_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("too-big-total.zip");
+        let manifest_json = format!(
+            r#"{{"schema":1,"project":{{"id":"p","title":"t","alsPath":"a"}},"createdAt":0,"appVersion":"0","files":[{{"archivePath":"a","originalPath":"/a","stage":null,"exportType":null,"versionLabel":null,"isFinal":false,"sizeBytes":{},"sha256":"a","mtime":0}}],"missing":[]}}"#,
+            limits::MAX_TOTAL_UNCOMPRESSED_BYTES + 1
+        );
+        write_manifest_only_zip(&zip_path, &manifest_json);
+
+        let err = verify_archive(&zip_path).unwrap_err();
+        assert!(err.contains("total"), "unexpected error: {err}");
+    }
+
+    fn write_single_entry_zip(zip_path: &Path, claimed_size_bytes: u64, actual_contents: &[u8]) {
+        let manifest_json = format!(
+            r#"{{
+                "schema": 1,
+                "project": {{"id": "proj-1", "title": "Song", "alsPath": "song.als"}},
+                "createdAt": 0,
+                "appVersion": "0.0.0",
+                "files": [{{
+                    "archivePath": "file.bin",
+                    "originalPath": "/tmp/file.bin",
+                    "stage": null, "exportType": null, "versionLabel": null,
+                    "isFinal": false, "sizeBytes": {claimed_size_bytes}, "sha256": "irrelevant", "mtime": 0
+                }}],
+                "missing": []
+            }}"#
+        );
+        let file = File::create(zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(manifest_json.as_bytes()).unwrap();
+        zip.start_file("file.bin", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(actual_contents).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn verify_reports_corrupt_for_an_entry_larger_than_its_manifest_size_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("oversized-entry.zip");
+        write_single_entry_zip(&zip_path, 3, b"this is way more than 3 bytes");
+
+        let report = verify_archive(&zip_path).unwrap();
+        assert_eq!(report.corrupt_count, 1);
+        assert_eq!(report.files[0].status, "corrupt");
+        assert_eq!(report.files[0].actual_sha256, None);
+    }
+
+    #[test]
+    fn restore_rejects_an_entry_larger_than_its_manifest_size_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("oversized-entry.zip");
+        write_single_entry_zip(&zip_path, 3, b"this is way more than 3 bytes");
+
+        let dest = dir.path().join("restored");
+        let outcome = restore_archive(&zip_path, &dest, |_, _, _| {}).unwrap();
+
+        assert_eq!(outcome.error_count, 1);
+        assert_eq!(outcome.ok_count, 0);
+        assert_eq!(outcome.files[0].status, "error");
+        assert!(outcome.files[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("size_bytes"));
+        // No partial file left on disk from the aborted copy.
+        assert!(!dest.join("file.bin").exists());
+    }
+
+    #[test]
+    fn verify_and_restore_still_accept_an_entry_at_exactly_its_claimed_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("exact-size-entry.zip");
+        let contents = b"exact-five";
+        // sha256("exact-five")
+        let expected_sha = hex::encode(Sha256::digest(contents));
+        let manifest_json = format!(
+            r#"{{
+                "schema": 1,
+                "project": {{"id": "proj-1", "title": "Song", "alsPath": "song.als"}},
+                "createdAt": 0,
+                "appVersion": "0.0.0",
+                "files": [{{
+                    "archivePath": "file.bin",
+                    "originalPath": "/tmp/file.bin",
+                    "stage": null, "exportType": null, "versionLabel": null,
+                    "isFinal": false, "sizeBytes": {}, "sha256": "{expected_sha}", "mtime": 0
+                }}],
+                "missing": []
+            }}"#,
+            contents.len()
+        );
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            zip.start_file("manifest.json", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(manifest_json.as_bytes()).unwrap();
+            zip.start_file("file.bin", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(contents).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let report = verify_archive(&zip_path).unwrap();
+        assert_eq!(report.ok_count, 1);
+        assert_eq!(report.corrupt_count, 0);
+
+        let dest = dir.path().join("restored");
+        let outcome = restore_archive(&zip_path, &dest, |_, _, _| {}).unwrap();
+        assert_eq!(outcome.ok_count, 1);
+        assert_eq!(outcome.error_count, 0);
+        assert_eq!(std::fs::read(dest.join("file.bin")).unwrap(), contents);
     }
 }

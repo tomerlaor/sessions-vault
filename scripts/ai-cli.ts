@@ -14,6 +14,11 @@ import {
   streamLyricsSuggestion,
   testAIConnection,
 } from "../src/lib/ai";
+import { isRankingOnlyModel } from "../src/lib/openrouter-decisions";
+import {
+  RANKING_ENABLED,
+  DEFAULT_OPENROUTER_MODEL_ID,
+} from "../src/lib/ai-settings";
 import {
   buildLyricsPopupPrompt,
   buildLyricsSuggestionPrompt,
@@ -72,9 +77,11 @@ decisions generators, style summary; never the Tab Agent or ping)
 Decisions models (OpenRouter only — e.g. typesafe/jev-1.14, see docs/ai-eval.md)
   A decisions model answers typed questions instead of writing text, so every
   command below generates candidates with a separate chat model and has the
-  decisions model rank them ("generate, then decide").
-  --generator <id>         chat model that generates candidates (default anthropic/claude-haiku-4.5)
-  --candidates <k>         candidates generated per suggestion, 2-8 (default 4)
+  decisions model rank them ("generate, then decide"). This path is gated by
+  RANKING_ENABLED in src/lib/ai-settings.ts (off by default, #143) — flip it
+  to true locally to exercise --decisions with this CLI.
+  --generator <id>         chat model that generates candidates (default ${DEFAULT_OPENROUTER_MODEL_ID})
+  --candidates <k>         candidates generated per suggestion, 2-3 (default 3)
   --decisions <m>          auto (default) | on | off — force --model's classification
 
 tab options
@@ -96,6 +103,15 @@ lyrics / lyrics-popup options
 eval options
   --n <count>              trials per fixture, default 3
   --rubric                 also write a blind CSV for human scoring
+  --line-candidates        R5: completion/next_line/alternative use the new
+                           one-shot multi-candidate path (generateLyricsLineCandidates,
+                           then sanitize/validate/rank locally) instead of the
+                           legacy single-line stream. Scores the TOP-RANKED
+                           candidate (same thing the app would show first).
+                           Same effect as env LYRICS_EVAL_LINE_CANDIDATES=1.
+                           next_word is unaffected either way. Omit to run the
+                           legacy path — run the suite once with and once
+                           without this flag to compare before/after.
   Runs every fixture in tests/fixtures/lyrics-eval/ through the production
   prompt builders and model calls. Writes eval-results/<date>-<model>.json
   and .md (gitignored — never commit results, only fixtures/code).
@@ -104,8 +120,8 @@ Examples
   OPENROUTER_API_KEY=sk-or-... npm run ai -- ping --model typesafe/jev-router
   npm run ai -- tab --section Chorus --chords "C G Am F" --instruments guitar,bass --model <id>
   npm run ai -- lyrics --lyrics "I walk alone\\nthrough the empty street" --mode next_line --model <id>
-  npm run ai -- eval --model anthropic/claude-haiku-4.5 --n 3 --rubric
-  OPENROUTER_API_KEY=sk-or-... npm run ai -- eval --model typesafe/jev-1.14 --generator anthropic/claude-haiku-4.5 --n 3 --rubric
+  npm run ai -- eval --model anthropic/claude-haiku-5.5 --n 3 --rubric
+  OPENROUTER_API_KEY=sk-or-... npm run ai -- eval --model typesafe/jev-1.14 --generator anthropic/claude-haiku-5.5 --n 3 --rubric
   npm run ai -- eval --model anthropic/claude-haiku-5.5 --n 3 --rubric --reasoning default
 `;
 
@@ -130,8 +146,9 @@ const { values, positionals } = parseArgs({
     key: { type: "string" },
     n: { type: "string", default: "3" },
     rubric: { type: "boolean", default: false },
-    generator: { type: "string", default: "anthropic/claude-haiku-4.5" },
-    candidates: { type: "string", default: "4" },
+    "line-candidates": { type: "boolean", default: false },
+    generator: { type: "string", default: DEFAULT_OPENROUTER_MODEL_ID },
+    candidates: { type: "string", default: "3" },
     decisions: { type: "string", default: "auto" },
     reasoning: { type: "string", default: "off" },
     help: { type: "boolean", short: "h" },
@@ -164,30 +181,69 @@ export function resolveLyricsReasoning(flag: string): LyricsReasoningSetting {
     : (flag as LyricsReasoningSetting);
 }
 
-export function buildConfig(): AIConfig {
-  const provider = values.provider as AIProvider;
+export const DECISIONS_ON_NOOP_WARNING =
+  "--decisions on has no effect while RANKING_ENABLED is false in src/lib/ai-settings.ts; flip that flag to exercise the ranking path.";
+
+export function parseCandidatesOption(raw: string): number {
+  const candidates = Number(raw);
+  if (!Number.isInteger(candidates) || candidates < 2 || candidates > 3) {
+    throw new Error("--candidates must be an integer between 2 and 3");
+  }
+  return candidates;
+}
+
+export type CliConfigOptions = {
+  provider?: string;
+  model?: string;
+  "base-url"?: string;
+  generator?: string;
+  candidates?: string;
+  decisions?: string;
+  reasoning?: string;
+};
+
+export function buildConfigFrom(opts: CliConfigOptions): AIConfig {
+  const provider = (opts.provider ?? "openrouter") as AIProvider;
   const local = provider === "ollama" || provider === "lmstudio";
   const keyVar = KEY_ENV[provider];
   const apiKey = keyVar ? (process.env[keyVar] ?? "") : "";
   if (!local && !apiKey) fail(`set ${keyVar} in your environment`);
-  const decisions = values.decisions as string;
+  const decisions = opts.decisions ?? "auto";
   if (!["auto", "on", "off"].includes(decisions)) {
     fail('--decisions must be "auto", "on", or "off"');
   }
-  const candidates = Number(values.candidates);
-  if (!Number.isInteger(candidates) || candidates < 2 || candidates > 8) {
-    fail("--candidates must be an integer between 2 and 8");
+  let candidates: number;
+  try {
+    candidates = parseCandidatesOption(opts.candidates ?? "3");
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+  }
+  const model = opts.model ?? process.env.AI_MODEL ?? "";
+  // #143: the actual ranking call sites in src/lib/ai.ts gate on
+  // lyricsRankingEnabled/lyricsRankingModel (plus RANKING_ENABLED) rather
+  // than lyricsDecisionsMode — mirror --decisions into those fields so this
+  // CLI's existing flags keep driving the pipeline once that flag is on.
+  const looksLikeRanking =
+    decisions === "on" || (decisions !== "off" && isRankingOnlyModel(model));
+  if (decisions === "on" && !RANKING_ENABLED) {
+    console.warn(DECISIONS_ON_NOOP_WARNING);
   }
   return {
     provider,
     apiKey,
-    baseUrl: values["base-url"] ?? "",
-    model: values.model ?? process.env.AI_MODEL ?? "",
-    lyricsGeneratorModel: values.generator,
+    baseUrl: opts["base-url"] ?? "",
+    model,
+    lyricsGeneratorModel: opts.generator ?? DEFAULT_OPENROUTER_MODEL_ID,
     lyricsCandidateCount: candidates,
     lyricsDecisionsMode: decisions as LyricsDecisionsMode,
-    lyricsReasoning: resolveLyricsReasoning(values.reasoning),
+    lyricsReasoning: resolveLyricsReasoning(opts.reasoning ?? "off"),
+    lyricsRankingEnabled: looksLikeRanking,
+    lyricsRankingModel: looksLikeRanking ? model : undefined,
   };
+}
+
+export function buildConfig(): AIConfig {
+  return buildConfigFrom(values);
 }
 
 function slugify(id: string): string {
@@ -313,12 +369,17 @@ async function main() {
       break;
     }
     case "lyrics-popup": {
+      const enabledModes: LyricSuggestionMode[] = [
+        "completion",
+        "alternative",
+        "next_line",
+      ];
       const { system, prompt } = buildLyricsPopupPrompt({
         ...lyricsInput(),
-        enabledModes: ["completion", "alternative", "next_line"],
+        enabledModes,
       });
       const result = await timed("lyrics-popup", () =>
-        generatePopupSuggestions(cfg, system, prompt),
+        generatePopupSuggestions(cfg, system, prompt, enabledModes),
       );
       console.log(JSON.stringify(result, null, 2));
       break;
@@ -327,28 +388,44 @@ async function main() {
       if (!cfg.model) fail("eval requires --model <id>");
       const n = Number(values.n);
       if (!Number.isInteger(n) || n < 1) fail("--n must be a positive integer");
+      // R5: --line-candidates (or LYRICS_EVAL_LINE_CANDIDATES=1) switches
+      // completion/next_line/alternative to the new one-shot multi-candidate
+      // path (sanitized/validated/ranked locally) instead of the legacy
+      // single-line stream, so the same fixture suite can be run before and
+      // after on one commit — see docs/ai-eval.md.
+      const useLineCandidates =
+        values["line-candidates"] ||
+        process.env.LYRICS_EVAL_LINE_CANDIDATES === "1";
 
       const decisions = await isLyricsModelDecisions(cfg);
       const fixtures = loadFixtures();
       const summary = summarizeFixtures(fixtures);
       console.error(
-        `fixtures=${summary.total} (en=${summary.byLang.en} he=${summary.byLang.he}) model=${cfg.model}${decisions ? ` (decisions, generator=${cfg.lyricsGeneratorModel})` : ""} n=${n}`,
+        `fixtures=${summary.total} (en=${summary.byLang.en} he=${summary.byLang.he}) model=${cfg.model}${decisions ? ` (decisions, generator=${cfg.lyricsGeneratorModel})` : ""} n=${n}${useLineCandidates ? " (line-candidates)" : ""}`,
       );
 
       const run = await timed("eval", () =>
-        runEval(cfg, fixtures, n, ({ caseId, done, total }) => {
-          console.error(`[eval] ${done}/${total} ${caseId}`);
-        }),
+        runEval(
+          cfg,
+          fixtures,
+          n,
+          ({ caseId, done, total }) => {
+            console.error(`[eval] ${done}/${total} ${caseId}`);
+          },
+          { candidates: useLineCandidates },
+        ),
       );
 
       mkdirSync("eval-results", { recursive: true });
       const date = new Date().toISOString().slice(0, 10);
       // The ranker is always first in the slug so results for the same
       // decisions model sort together regardless of which generator ran.
+      // --line-candidates gets its own suffix so a before/after pair never
+      // overwrites each other's files.
       const slug =
-        decisions && cfg.lyricsGeneratorModel
+        (decisions && cfg.lyricsGeneratorModel
           ? `${slugify(cfg.model)}+${slugify(cfg.lyricsGeneratorModel)}`
-          : slugify(cfg.model);
+          : slugify(cfg.model)) + (useLineCandidates ? "-line-candidates" : "");
       const base = join("eval-results", `${date}-${slug}`);
 
       writeFileSync(`${base}.json`, JSON.stringify(run, null, 2));

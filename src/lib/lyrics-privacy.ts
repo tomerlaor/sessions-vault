@@ -1,5 +1,6 @@
 import type { AIConfig, AIFeature, AIProvider, LyricsAIConfig } from "../types";
 import { resolveIsDecisionsModel } from "./openrouter-decisions";
+import { RANKING_ENABLED } from "./ai-settings";
 
 export const CLOUD_AI_PROVIDERS: AIProvider[] = [
   "openai",
@@ -181,6 +182,30 @@ export function handleConsentEscape(
   e.stopPropagation();
   if (opts.disabled) return;
   opts.onDismiss();
+}
+
+// What the Tab Agent consent dialog's "Use cloud" should do once the user
+// confirms, given the provider the dialog actually showed (`consentProvider`)
+// and whatever AIConfig is live right now. A provider change while the
+// dialog was open (e.g. Settings changed in another window) must never
+// result in consent being stamped for a provider the user never saw (#112
+// item 1).
+export type ConsentConfirmDecision =
+  | { action: "confirm"; provider: AIProvider }
+  | { action: "reconsent"; provider: AIProvider }
+  | { action: "use_local" };
+
+export function resolveConsentConfirm(
+  consentProvider: AIProvider,
+  current: AIConfig,
+): ConsentConfirmDecision {
+  if (current.provider === consentProvider) {
+    return { action: "confirm", provider: consentProvider };
+  }
+  if (isCloudProvider(current.provider)) {
+    return { action: "reconsent", provider: current.provider };
+  }
+  return { action: "use_local" };
 }
 
 // Settings → AI Assistant "Revoke" for the lyrics helper: clears only the
@@ -370,16 +395,22 @@ export function lyricsOverlayOnAIConfigChange(
 // best-effort, synchronous check (pattern-only, no catalog fetch) — it can
 // under-detect a decisions model that's only in the live catalog, in which
 // case the badge just shows the single model as usual.
+// #143: never show "model + generator" while ranking is disabled, even if
+// a legacy config still has a ranking-only model or lyricsDecisionsMode set.
 export function aiBadgeLabel(cfg: AIConfig | null): string | null {
   if (!cfg) return null;
   if (isLocalProvider(cfg.provider)) return "AI · Local";
   const model = cfg.model || "default";
   if (
+    RANKING_ENABLED &&
     cfg.provider === "openrouter" &&
-    resolveIsDecisionsModel(model, cfg.lyricsDecisionsMode)
+    (cfg.lyricsRankingEnabled
+      ? !!cfg.lyricsRankingModel
+      : resolveIsDecisionsModel(model, cfg.lyricsDecisionsMode))
   ) {
-    const generator = cfg.lyricsGeneratorModel || "default generator";
-    return `AI · Cloud: ${cfg.provider}/${model} + ${generator}`;
+    const ranker = cfg.lyricsRankingModel || model;
+    const generator = cfg.lyricsGeneratorModel || cfg.model || "default";
+    return `AI · Cloud: ${cfg.provider}/${ranker} + ${generator}`;
   }
   return `AI · Cloud: ${cfg.provider}/${model}`;
 }

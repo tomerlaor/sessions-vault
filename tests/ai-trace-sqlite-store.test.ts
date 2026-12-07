@@ -2,13 +2,19 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   SqliteTraceStore,
   RETENTION_DAYS,
+  ORPHAN_OUTCOME_GRACE_MS,
   RETENTION_MAX_SPANS,
   FLUSH_INTERVAL_MS,
+  FLUSH_BATCH_SIZE,
   PRUNE_EVERY_N_INSERTS,
   MAX_ROWS_PER_INSERT,
 } from "../src/lib/ai-trace/sqlite-store";
 import type { TraceDb } from "../src/db/trace-client";
-import type { AttemptRecord, SpanRecord } from "../src/lib/ai-trace/types";
+import type {
+  AttemptRecord,
+  OutcomeRecord,
+  SpanRecord,
+} from "../src/lib/ai-trace/types";
 
 interface Call {
   sql: string;
@@ -51,6 +57,26 @@ function makeSpan(id: string): SpanRecord {
 
 function makeAttempt(spanId: string): AttemptRecord {
   return { spanId, attempt: 1, startedAt: Date.now(), status: "ok" };
+}
+
+function makeOutcome(
+  suggestionId: string,
+  overrides: Partial<OutcomeRecord> = {},
+): OutcomeRecord {
+  return {
+    suggestionId,
+    spanId: "span-1",
+    candidateIndex: 0,
+    outcome: "accepted",
+    tag: null,
+    decidedAt: Date.now(),
+    latencyToDecisionMs: 500,
+    feedbackMode: null,
+    surface: null,
+    trigger: null,
+    candidateKind: null,
+    ...overrides,
+  };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -190,14 +216,47 @@ describe("SqliteTraceStore", () => {
     expect(calls.some((c) => c.sql.includes("ai_payloads"))).toBe(false);
   });
 
-  it("prune() is a no-op (no DELETEs) when nothing is beyond the retention window — never deletes attempts whose span just isn't flushed yet (nit, #118)", async () => {
+  it("prune() skips retention DELETEs when nothing is beyond the window — never deletes attempts whose span just isn't flushed yet (nit, #118)", async () => {
     const { db, calls } = makeFakeDb([]);
     const store = makeStore(async () => db);
     calls.length = 0;
 
     await store.prune();
 
-    expect(calls.some((c) => c.sql.startsWith("DELETE"))).toBe(false);
+    expect(calls.some((c) => c.sql.startsWith("DELETE FROM ai_spans"))).toBe(
+      false,
+    );
+    expect(calls.some((c) => c.sql.startsWith("DELETE FROM ai_attempts"))).toBe(
+      false,
+    );
+    // Orphan-outcome cleanup still runs (Clear-log leftovers), but only
+    // for outcomes older than the grace window, not for a spannless
+    // attempt/outcome whose span is still in the buffer.
+    const orphanDelete = calls.find(
+      (c) =>
+        c.sql.startsWith("DELETE FROM ai_outcomes") && c.sql.includes("NOT IN"),
+    );
+    expect(orphanDelete).toBeDefined();
+    const [graceCutoff] = orphanDelete!.params as [number];
+    expect(
+      Math.abs(graceCutoff - (Date.now() - ORPHAN_OUTCOME_GRACE_MS)),
+    ).toBeLessThan(5000);
+  });
+
+  it("prune() drops leftover outcomes whose span is gone and older than the grace window", async () => {
+    const { db, calls } = makeFakeDb([]);
+    const store = makeStore(async () => db);
+    calls.length = 0;
+
+    await store.prune();
+
+    const orphanDelete = calls.find(
+      (c) =>
+        c.sql.startsWith("DELETE FROM ai_outcomes") &&
+        c.sql.includes("NOT IN (SELECT span_id FROM ai_spans)") &&
+        c.sql.includes("decided_at <"),
+    );
+    expect(orphanDelete).toBeDefined();
   });
 
   it("prunes automatically every 500 inserts", async () => {
@@ -521,5 +580,125 @@ describe("SqliteTraceStore", () => {
     expect(calls.some((c) => c.sql.includes("INSERT INTO ai_spans"))).toBe(
       true,
     );
+  });
+
+  describe("writeOutcome (T3, #91)", () => {
+    it("batches like write()/writeAttempt(), flushing as an upsert INSERT", async () => {
+      const { db, calls } = makeFakeDb();
+      const store = makeStore(async () => db);
+      await tick(); // let the constructor's own startup prune land first
+      calls.length = 0;
+
+      store.writeOutcome(makeOutcome("span-1:0"));
+      await store.flush();
+
+      const outcomeInsert = calls.find((c) =>
+        c.sql.includes("INSERT INTO ai_outcomes"),
+      );
+      expect(outcomeInsert).toBeDefined();
+      expect(outcomeInsert?.sql).toContain("ON CONFLICT(suggestion_id)");
+      expect(outcomeInsert?.sql).toContain("DO UPDATE");
+    });
+
+    it("flushes automatically once spans+attempts+outcomes together hit the batch size", async () => {
+      const { db, calls } = makeFakeDb();
+      const store = makeStore(async () => db);
+      await tick();
+      calls.length = 0;
+
+      for (let i = 0; i < FLUSH_BATCH_SIZE - 1; i++) {
+        store.writeOutcome(makeOutcome(`span-1:${i}`));
+      }
+      await tick();
+      expect(
+        calls.filter((c) => c.sql.includes("INSERT INTO ai_outcomes")),
+      ).toHaveLength(0);
+
+      store.writeOutcome(makeOutcome(`span-1:${FLUSH_BATCH_SIZE - 1}`));
+      await tick();
+      expect(
+        calls.filter((c) => c.sql.includes("INSERT INTO ai_outcomes")),
+      ).toHaveLength(1);
+    });
+
+    it("a later write for the same suggestion_id lands as an UPDATE of the same row, not a duplicate insert — real-SQLite-shaped assertion is in ai-trace-sqlite-real.test.ts; here we assert both rows go out in one upserting statement", async () => {
+      const { db, calls } = makeFakeDb();
+      const store = makeStore(async () => db);
+      await tick();
+      calls.length = 0;
+
+      store.writeOutcome(
+        makeOutcome("span-1:0", { outcome: "rejected", tag: null }),
+      );
+      store.writeOutcome(
+        makeOutcome("span-1:0", { outcome: "rejected", tag: "too_cheesy" }),
+      );
+      await store.flush();
+
+      const outcomeInserts = calls.filter((c) =>
+        c.sql.includes("INSERT INTO ai_outcomes"),
+      );
+      expect(outcomeInserts).toHaveLength(1);
+      // Two rows worth of params bound in the one upserting statement — the
+      // second (with the tag) is what SQLite's ON CONFLICT will keep.
+      expect(outcomeInserts[0].params).toHaveLength(2 * 11);
+    });
+
+    it("swallows a flush failure and counts it instead of throwing", async () => {
+      const { db, setShouldFail } = makeFakeDb();
+      const store = makeStore(async () => db);
+      await tick();
+      setShouldFail(true);
+      store.writeOutcome(makeOutcome("span-1:0"));
+      await expect(store.flush()).resolves.toBeUndefined();
+      expect(store.droppedRecordCount).toBeGreaterThan(0);
+    });
+
+    it("writes nothing while disabled (isActive() false), matching write()/writeAttempt()", async () => {
+      const { db, calls } = makeFakeDb();
+      const store = makeStore(async () => db);
+      await tick();
+      calls.length = 0;
+
+      store.disable();
+      store.writeOutcome(makeOutcome("span-1:0"));
+      await store.flush();
+
+      expect(calls.some((c) => c.sql.includes("INSERT"))).toBe(false);
+    });
+
+    it("a stale handle() (captured before a generation bump) drops outcome writes the same way it drops span/attempt writes", async () => {
+      const { db, calls } = makeFakeDb();
+      const store = makeStore(async () => db);
+      await tick();
+      calls.length = 0;
+
+      const staleHandle = store.handle();
+      store.bumpGeneration();
+      store.enable();
+
+      staleHandle.writeOutcome?.(makeOutcome("span-1:0"));
+      await store.flush();
+
+      expect(calls.some((c) => c.sql.includes("INSERT"))).toBe(false);
+    });
+
+    it("clearAll drops any buffered (not yet flushed) outcome and deletes ai_outcomes on disk", async () => {
+      const { db, calls } = makeFakeDb([{ c: 0 }]);
+      const store = makeStore(async () => db);
+      await tick();
+      store.writeOutcome(makeOutcome("buffered-not-yet-flushed"));
+      calls.length = 0;
+
+      const result = await store.clearAll();
+
+      expect(result).toEqual({ ok: true });
+      expect(calls.some((c) => c.sql === "DELETE FROM ai_outcomes")).toBe(true);
+
+      // The buffered (never-flushed) outcome must not surface after clearAll.
+      calls.length = 0;
+      await store.flush();
+      expect(calls).toHaveLength(0);
+    });
   });
 });

@@ -18,6 +18,7 @@ import {
   revokeLyricsCloudConsent,
   revokeTabAgentCloudConsent,
   lyricsOverlayOnAIConfigChange,
+  resolveConsentConfirm,
   shouldStartWizardOnLocalConfigChange,
   tabAgentGreetingsOnUseLocalEvent,
   tabAgentOnAIConfigChange,
@@ -462,6 +463,41 @@ describe("gateLyricsAi wrapper equivalence", () => {
   });
 });
 
+describe("resolveConsentConfirm", () => {
+  const configWith = (overrides: Partial<AIConfig>): AIConfig => ({
+    provider: "openai",
+    apiKey: "",
+    baseUrl: "",
+    model: "",
+    lyricsModel: "",
+    tabAgentModel: "",
+    ...overrides,
+  });
+
+  it("binds consent to the shown provider when it still matches the live config", () => {
+    const current = configWith({ provider: "openrouter" });
+    expect(resolveConsentConfirm("openrouter", current)).toEqual({
+      action: "confirm",
+      provider: "openrouter",
+    });
+  });
+
+  it("does not stamp the new provider when it changed to another cloud provider mid-dialog", () => {
+    const current = configWith({ provider: "anthropic" });
+    expect(resolveConsentConfirm("openrouter", current)).toEqual({
+      action: "reconsent",
+      provider: "anthropic",
+    });
+  });
+
+  it("does not stamp cloud consent when the provider became local mid-dialog", () => {
+    const current = configWith({ provider: "ollama" });
+    expect(resolveConsentConfirm("openrouter", current)).toEqual({
+      action: "use_local",
+    });
+  });
+});
+
 describe("provider switch clears Tab Agent consent", () => {
   it("switchAIProvider drops tabAgent consent fields", () => {
     const current: AIConfig = {
@@ -553,6 +589,22 @@ describe("aiBadgeLabel", () => {
         model: "",
       }),
     ).toBe("AI · Cloud: anthropic/default");
+  });
+
+  it("does not say 'model + generator' for a ranking-only model while ranking is off", () => {
+    const label = aiBadgeLabel({
+      provider: "openrouter",
+      apiKey: "",
+      baseUrl: "",
+      model: "typesafe/jev-1.14",
+      lyricsGeneratorModel: "anthropic/claude-haiku-5.5",
+      lyricsDecisionsMode: "on",
+      lyricsRankingEnabled: true,
+      lyricsRankingModel: "typesafe/jev-1.14",
+    });
+    expect(label).toBe("AI · Cloud: openrouter/typesafe/jev-1.14");
+    expect(label).not.toContain("+");
+    expect(label).not.toContain("generator");
   });
 });
 

@@ -3,6 +3,17 @@
 // actual request bodies OpenRouter would receive — including everything
 // `createOpenRouterFetch`'s default `baseFetch = fetch` picks up implicitly.
 import { describe, it, expect, afterEach, vi } from "vitest";
+
+// #143: one test below ("decisions generator") exercises the ranking
+// pipeline, gated by RANKING_ENABLED (src/lib/ai-settings.ts) — mock it on
+// for this file; see tests/ai-ranking-gate.test.ts for the real-flag-off
+// coverage.
+vi.mock("../src/lib/ai-settings", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../src/lib/ai-settings")>();
+  return { ...actual, RANKING_ENABLED: true };
+});
+
 import {
   streamLyricsSuggestion,
   generateNextWordOptions,
@@ -189,6 +200,8 @@ describe("OpenRouter reasoning, end to end", () => {
       lyricsGeneratorModel: SEEDED_MODEL,
       lyricsCandidateCount: 2,
       lyricsReasoning: "off",
+      lyricsRankingEnabled: true,
+      lyricsRankingModel: "typesafe/jev-1.14",
     });
 
     await drain(streamLyricsSuggestion(cfg, "sys", "prompt"));

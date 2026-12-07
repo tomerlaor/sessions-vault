@@ -17,19 +17,14 @@ import {
   hasAIKey,
   setAIConfig,
 } from "../../db/queries/ai";
-import { OpenRouterModelPicker } from "./OpenRouterModelPicker";
 import {
   getLyricsAIConfig,
   setLyricsAIConfig,
   clearStyleMemory,
 } from "../../db/queries/lyrics-ai";
 import { getAiActivityConfig } from "../../db/queries/ai-trace";
-import {
-  testAIConnection,
-  OPENAI_MODELS,
-  ANTHROPIC_MODELS,
-  DEFAULT_LYRICS_CANDIDATE_COUNT,
-} from "../../lib/ai";
+import { testAIConnection } from "../../lib/ai";
+import { freshAIConfig } from "../../lib/ai-migration";
 import { traced } from "../../lib/ai-trace";
 import {
   clearAiActivityLog,
@@ -42,24 +37,18 @@ import {
   formatEntryCount,
 } from "../../lib/ai-trace/settings-log-ui";
 import {
-  resolveIsDecisionsModel,
-  fetchOpenRouterDecisionsModels,
-} from "../../lib/openrouter-decisions";
-import {
   needsCloudConsent,
   pickLocalProvider,
   revokeLyricsCloudConsent,
   revokeTabAgentCloudConsent,
-  switchAIProvider,
   switchToLocalAIConfig,
 } from "../../lib/lyrics-privacy";
 import CloudConsentSection from "./CloudConsentSection";
+import AIProviderSection from "./AIProviderSection";
 import type {
   LocalConfig,
   AIConfig,
-  AIProvider,
   LyricsAIConfig,
-  LyricsDecisionsMode,
   AiActivityConfig,
 } from "../../types";
 import LyricsAiSettings from "./LyricsAiSettings";
@@ -149,12 +138,7 @@ export default function SettingsModal({ onClose }: Props) {
   const [connectErr, setConnectErr] = useState<string | null>(null);
   const [detectedPaths, setDetectedPaths] = useState<string[]>([]);
 
-  const [aiCfg, setAiCfg] = useState<AIConfig>({
-    provider: "openai",
-    apiKey: "",
-    baseUrl: "",
-    model: "",
-  });
+  const [aiCfg, setAiCfg] = useState<AIConfig>(freshAIConfig);
   const [lyricsAICfg, setLyricsAICfgState] = useState<LyricsAIConfig>({
     enabled: false,
     mode: "inline",
@@ -180,17 +164,7 @@ export default function SettingsModal({ onClose }: Props) {
   const [keySaved, setKeySaved] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<"ok" | "error" | null>(null);
   const [aiTestErr, setAiTestErr] = useState<string | null>(null);
-  const [decisionsIds, setDecisionsIds] = useState<Set<string>>(new Set());
-
-  // Used only to decide whether to show the generator/candidates fields —
-  // a failed fetch just leaves pattern-only detection (still correct for
-  // the known typesafe/jev-* family).
-  useEffect(() => {
-    fetchOpenRouterDecisionsModels().then(
-      (models) => setDecisionsIds(new Set(models.map((m) => m.id))),
-      () => {},
-    );
-  }, []);
+  const [aiTestDurationMs, setAiTestDurationMs] = useState<number | null>(null);
 
   // Existence check only: never reads the secret, so it can't prompt.
   useEffect(() => {
@@ -341,6 +315,8 @@ export default function SettingsModal({ onClose }: Props) {
     setAiTesting(true);
     setAiTestResult(null);
     setAiTestErr(null);
+    setAiTestDurationMs(null);
+    const t0 = Date.now();
     try {
       // The key is only read from the keychain when actually needed.
       const apiKey = aiCfg.apiKey || (await getAIKey(aiCfg.provider));
@@ -350,6 +326,7 @@ export default function SettingsModal({ onClose }: Props) {
         (ctx) => testAIConnection({ ...aiCfg, apiKey }, { trace: ctx }),
       );
       setAiTestResult("ok");
+      setAiTestDurationMs(Date.now() - t0);
     } catch (e) {
       setAiTestResult("error");
       setAiTestErr(e instanceof Error ? e.message : String(e));
@@ -430,39 +407,6 @@ export default function SettingsModal({ onClose }: Props) {
       setClearingLog(false);
     }
   }, []);
-
-  const PROVIDERS: { id: AIProvider; label: string }[] = [
-    { id: "openai", label: "OpenAI" },
-    { id: "anthropic", label: "Anthropic" },
-    { id: "openrouter", label: "OpenRouter" },
-    { id: "ollama", label: "Ollama" },
-    { id: "lmstudio", label: "LM Studio" },
-  ];
-
-  const isCloud =
-    aiCfg.provider === "openai" ||
-    aiCfg.provider === "anthropic" ||
-    aiCfg.provider === "openrouter";
-  const isOpenRouter = aiCfg.provider === "openrouter";
-  const isLocal = aiCfg.provider === "ollama" || aiCfg.provider === "lmstudio";
-  const effectiveLyricsModel = aiCfg.lyricsModel || aiCfg.model;
-  const lyricsModelIsDecisions =
-    isOpenRouter &&
-    resolveIsDecisionsModel(
-      effectiveLyricsModel,
-      aiCfg.lyricsDecisionsMode,
-      decisionsIds,
-    );
-  const modelOptions =
-    aiCfg.provider === "openai"
-      ? OPENAI_MODELS
-      : aiCfg.provider === "anthropic"
-        ? ANTHROPIC_MODELS
-        : null;
-  const defaultBaseUrl =
-    aiCfg.provider === "ollama"
-      ? "http://localhost:11434"
-      : "http://localhost:1234";
 
   return (
     <div
@@ -824,334 +768,20 @@ export default function SettingsModal({ onClose }: Props) {
 
           <div style={{ height: 1, background: "var(--line)" }} />
 
-          {/* ── AI Assistant ── */}
+          {/* ── AI provider ── */}
           <section>
-            <SectionTitle>AI Assistant</SectionTitle>
-            <Hint>
-              Used by the Tab structure generator. Choose a provider and enter
-              your credentials.
-            </Hint>
-
-            {/* Provider pills */}
-            <div style={{ display: "flex", gap: 4, marginBottom: 12 }}>
-              {PROVIDERS.map((p) => (
-                <button
-                  key={p.id}
-                  className="tb-btn"
-                  style={
-                    aiCfg.provider === p.id
-                      ? {
-                          background: "var(--accent)",
-                          borderColor: "var(--accent)",
-                          color: "#1a0a00",
-                          fontWeight: 600,
-                        }
-                      : {}
-                  }
-                  onClick={() => handleSaveAI(switchAIProvider(aiCfg, p.id))}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {/* API key — cloud only */}
-              {isCloud && (
-                <>
-                  <input
-                    className="notes-area"
-                    type="password"
-                    placeholder={
-                      keySaved
-                        ? "Replace saved key…"
-                        : aiCfg.provider === "openai"
-                          ? "OpenAI API key (sk-…)"
-                          : aiCfg.provider === "openrouter"
-                            ? "OpenRouter API key (sk-or-…)"
-                            : "Anthropic API key (sk-ant-…)"
-                    }
-                    value={aiCfg.apiKey}
-                    onChange={(e) =>
-                      setAiCfg({ ...aiCfg, apiKey: e.target.value })
-                    }
-                    // Write to the keychain once, not on every keystroke, then
-                    // clear the field so the secret doesn't linger in the UI.
-                    onBlur={async () => {
-                      if (!aiCfg.apiKey) return;
-                      await handleSaveAI(aiCfg);
-                      setAiCfg((c) => ({ ...c, apiKey: "" }));
-                    }}
-                    style={{
-                      fontSize: 11,
-                      padding: "6px 8px",
-                      height: "auto",
-                      fontFamily: "var(--font-mono)",
-                    }}
-                  />
-                  {keySaved && (
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        fontSize: 11,
-                      }}
-                    >
-                      <span style={{ color: "var(--green)" }}>
-                        ✓ API key saved in keychain
-                      </span>
-                      <button
-                        className="tb-btn"
-                        style={{ fontSize: 10, padding: "2px 8px" }}
-                        onClick={handleRemoveKey}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  )}
-                </>
-              )}
-
-              {/* Base URL — local only */}
-              {isLocal && (
-                <input
-                  className="notes-area"
-                  placeholder={defaultBaseUrl}
-                  value={aiCfg.baseUrl}
-                  onChange={(e) =>
-                    handleSaveAI({ ...aiCfg, baseUrl: e.target.value })
-                  }
-                  style={{
-                    fontSize: 11,
-                    padding: "6px 8px",
-                    height: "auto",
-                    fontFamily: "var(--font-mono)",
-                  }}
-                />
-              )}
-
-              {/* Model — editable with suggestions */}
-              {isOpenRouter ? (
-                <>
-                  <OpenRouterModelPicker
-                    value={aiCfg.model}
-                    onChange={(model) => handleSaveAI({ ...aiCfg, model })}
-                    placeholder="Default model — search or type an ID…"
-                  />
-                  <Hint>Optional: use a different model per feature.</Hint>
-                  <OpenRouterModelPicker
-                    value={aiCfg.lyricsModel ?? ""}
-                    onChange={(lyricsModel) =>
-                      handleSaveAI({ ...aiCfg, lyricsModel })
-                    }
-                    placeholder="Lyrics AI model (default if empty)"
-                  />
-
-                  {lyricsModelIsDecisions && (
-                    <div
-                      style={{
-                        padding: 10,
-                        background: "var(--bg-2)",
-                        border: "1px solid var(--line-2)",
-                        borderRadius: 6,
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                      }}
-                    >
-                      <div
-                        style={{
-                          fontSize: 11,
-                          color: "var(--text-2)",
-                          lineHeight: 1.5,
-                        }}
-                      >
-                        <b>{effectiveLyricsModel || "This model"}</b> is a
-                        decisions model — it ranks lyric suggestions but
-                        can&apos;t write them. A generator model writes the
-                        candidates it ranks.
-                      </div>
-                      <OpenRouterModelPicker
-                        value={aiCfg.lyricsGeneratorModel ?? ""}
-                        onChange={(lyricsGeneratorModel) =>
-                          handleSaveAI({ ...aiCfg, lyricsGeneratorModel })
-                        }
-                        placeholder="Candidate generator model (defaults to Claude Haiku)"
-                      />
-                      <label
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 8,
-                          fontSize: 11,
-                          color: "var(--text-2)",
-                        }}
-                      >
-                        Candidates to generate per suggestion
-                        <input
-                          type="number"
-                          min={2}
-                          max={8}
-                          className="notes-area"
-                          value={
-                            aiCfg.lyricsCandidateCount ??
-                            DEFAULT_LYRICS_CANDIDATE_COUNT
-                          }
-                          onChange={(e) =>
-                            handleSaveAI({
-                              ...aiCfg,
-                              lyricsCandidateCount: Math.min(
-                                8,
-                                Math.max(2, Number(e.target.value) || 2),
-                              ),
-                            })
-                          }
-                          style={{
-                            width: 48,
-                            fontSize: 11,
-                            padding: "4px 6px",
-                            height: "auto",
-                          }}
-                        />
-                      </label>
-                    </div>
-                  )}
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      fontSize: 11,
-                      color: "var(--text-2)",
-                    }}
-                  >
-                    Decisions model detection
-                    <select
-                      value={aiCfg.lyricsDecisionsMode ?? "auto"}
-                      onChange={(e) =>
-                        handleSaveAI({
-                          ...aiCfg,
-                          lyricsDecisionsMode: e.target
-                            .value as LyricsDecisionsMode,
-                        })
-                      }
-                      style={{
-                        fontSize: 11,
-                        padding: "3px 6px",
-                        background: "var(--bg-2)",
-                        color: "var(--text-1)",
-                        border: "1px solid var(--line-2)",
-                        borderRadius: 4,
-                      }}
-                    >
-                      <option value="auto">Auto-detect</option>
-                      <option value="on">Force on</option>
-                      <option value="off">Force off</option>
-                    </select>
-                  </label>
-
-                  <OpenRouterModelPicker
-                    value={aiCfg.tabAgentModel ?? ""}
-                    onChange={(tabAgentModel) =>
-                      handleSaveAI({ ...aiCfg, tabAgentModel })
-                    }
-                    placeholder="Tab Agent model (default if empty)"
-                  />
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      fontSize: 11,
-                      color: "var(--text-2)",
-                      cursor: "pointer",
-                      marginTop: 2,
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={aiCfg.openRouterDenyDataCollection !== false}
-                      onChange={(e) =>
-                        handleSaveAI({
-                          ...aiCfg,
-                          openRouterDenyDataCollection: e.target.checked,
-                        })
-                      }
-                      style={{
-                        accentColor: "var(--accent)",
-                        width: 13,
-                        height: 13,
-                      }}
-                    />
-                    Don&apos;t route to providers that collect or train on
-                    prompts
-                  </label>
-                </>
-              ) : (
-                <>
-                  {modelOptions && (
-                    <datalist id="ai-model-list">
-                      {modelOptions.map((m) => (
-                        <option key={m} value={m} />
-                      ))}
-                    </datalist>
-                  )}
-                  <input
-                    className="notes-area"
-                    list={modelOptions ? "ai-model-list" : undefined}
-                    placeholder={
-                      modelOptions
-                        ? "Model name or pick from list…"
-                        : "Model name (e.g. llama3, mistral)"
-                    }
-                    value={aiCfg.model}
-                    onChange={(e) =>
-                      handleSaveAI({ ...aiCfg, model: e.target.value })
-                    }
-                    style={{
-                      fontSize: 11,
-                      padding: "6px 8px",
-                      height: "auto",
-                      fontFamily: "var(--font-mono)",
-                    }}
-                  />
-                </>
-              )}
-
-              {/* Test row */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 10,
-                  marginTop: 2,
-                }}
-              >
-                <button
-                  className="tb-btn"
-                  style={{ fontSize: 11, padding: "4px 12px" }}
-                  disabled={aiTesting}
-                  onClick={handleTestAI}
-                >
-                  {aiTesting ? "Testing…" : "Test connection"}
-                </button>
-                {aiTestResult === "ok" && (
-                  <span style={{ fontSize: 11, color: "var(--green)" }}>
-                    ✓ Connected
-                  </span>
-                )}
-                {aiTestResult === "error" && (
-                  <span
-                    style={{ fontSize: 11, color: "var(--red)" }}
-                    title={aiTestErr ?? ""}
-                  >
-                    ✕ {aiTestErr ? aiTestErr.slice(0, 60) : "Failed"}
-                  </span>
-                )}
-              </div>
-            </div>
+            <AIProviderSection
+              cfg={aiCfg}
+              keySaved={keySaved}
+              setCfg={setAiCfg}
+              saveCfg={handleSaveAI}
+              onRemoveKey={handleRemoveKey}
+              testing={aiTesting}
+              testResult={aiTestResult}
+              testDurationMs={aiTestDurationMs}
+              testErr={aiTestErr}
+              onTest={handleTestAI}
+            />
 
             <div
               style={{
@@ -1248,10 +878,13 @@ export default function SettingsModal({ onClose }: Props) {
               Saves a local record of each AI request: when it ran and how long
               it took, which feature, song, provider and model, token counts and
               estimated cost, and whether it succeeded (with a short error note
-              if not). It never stores the text of your lyrics, tabs, chats or
-              prompts. Stays on this Mac, in the app&apos;s config folder
-              (ai-traces.db), and is never included in backups. Turning this off
-              deletes the existing log. Off by default.
+              if not). If a suggestion was shown, it also records whether you
+              accepted, dismissed or rejected it, any feedback tag you chose,
+              and roughly how quickly you decided. It never stores the text of
+              your lyrics, tabs, chats or prompts. Stays on this Mac, in the
+              app&apos;s config folder (ai-traces.db), and is never included in
+              backups. Turning this off deletes the existing log. Off by
+              default.
             </Hint>
             {aiActivityCfg.keepAiActivityLog && (
               <button
