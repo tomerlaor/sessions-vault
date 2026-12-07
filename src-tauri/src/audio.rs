@@ -327,7 +327,7 @@ mod tests {
     fn flags_clipping_on_a_run_of_full_scale_samples() {
         let dir = TempDir::new().unwrap();
         let mut samples = sine(0.3, 1000);
-        samples.extend(std::iter::repeat(1.0).take(10));
+        samples.extend(std::iter::repeat_n(1.0, 10));
         let path = write_wav(&dir, "d.wav", 44100, 16, 1, false, &samples);
         let info = inspect_audio(&path).unwrap();
         assert!(info.clipped);
