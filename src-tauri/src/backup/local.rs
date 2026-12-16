@@ -1,4 +1,4 @@
-use super::StageFileInput;
+use super::{SampleOptions, StageFileInput};
 use std::path::Path;
 
 #[allow(clippy::too_many_arguments)]
@@ -11,9 +11,10 @@ pub fn backup_to_local(
     tabs: Option<&str>,
     todos: Option<&str>,
     stage_files: &[StageFileInput],
+    samples: Option<&SampleOptions>,
 ) -> Result<super::BackupResult, String> {
     let als_path = Path::new(file_path);
-    let (zip_tmp, manifest) = super::zip_project(
+    let (zip_tmp, manifest) = super::zip_project_with_samples(
         als_path,
         title,
         project_id,
@@ -21,6 +22,7 @@ pub fn backup_to_local(
         tabs,
         todos,
         stage_files,
+        samples,
     )?;
 
     let dest_dir = Path::new(dest_dir);
