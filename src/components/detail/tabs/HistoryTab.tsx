@@ -1,5 +1,4 @@
 import { useState, useEffect, useCallback } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   getBackups,
@@ -10,6 +9,10 @@ import {
   getGDriveFolderConfig,
   getStageSelection,
   setStageSelection,
+  getSampleSettings,
+  setSampleSettings,
+  getBackupSchedule,
+  setBackupSchedule,
 } from "../../../db/queries/backups";
 import { listFiles } from "../../../db/queries/project-files";
 import {
@@ -20,6 +23,15 @@ import {
   toStageFileInput,
   type StageFileInput,
 } from "../../../lib/backup-stages";
+import {
+  runProjectBackup,
+  type BackupTarget,
+  type SampleSettings,
+} from "../../../lib/backup-runner";
+import {
+  toggleSelectedProject,
+  type BackupSchedule,
+} from "../../../lib/backup-schedule";
 import RestoreWizard from "./RestoreWizard";
 import type {
   Project,
@@ -35,21 +47,8 @@ interface Props {
   onRestoreWizardOpenChange?: (open: boolean) => void;
 }
 
-interface BackupResult {
-  provider: string;
-  destination: string;
-  sizeBytes: number;
-  checksum: string;
-  status: "ok" | "partial";
-  missingCount: number;
-  manifestJson: string;
-}
-
 // What to run once the stage picker (if shown) is confirmed.
-type PendingBackup =
-  | { kind: "local"; destinationDir: string }
-  | { kind: "gdrive-folder"; destinationDir: string }
-  | { kind: "gdrive-api"; clientId: string };
+type PendingBackup = BackupTarget;
 
 function fmt(secs: number) {
   return new Date(secs * 1000).toLocaleString([], {
@@ -116,21 +115,30 @@ export default function HistoryTab({
 
   const [pending, setPending] = useState<PendingBackup | null>(null);
   const [selectedStages, setSelectedStages] = useState<Set<string>>(new Set());
+  const [sampleSettings, setSampleSettingsState] =
+    useState<SampleSettings | null>(null);
+  const [includeSamples, setIncludeSamples] = useState(true);
+  const [schedule, setSchedule] = useState<BackupSchedule | null>(null);
 
   const stageGroups = groupFilesByStage(files);
+  const isAbleton = /\.als$/i.test(p.filePath);
 
   const reload = useCallback(async () => {
-    const [bs, gc, gf, fs, remembered] = await Promise.all([
+    const [bs, gc, gf, fs, remembered, samples, sched] = await Promise.all([
       getBackups(p.id),
       getGDriveConfig(),
       getGDriveFolderConfig(),
       listFiles(p.id),
       getStageSelection(),
+      getSampleSettings(),
+      getBackupSchedule(),
     ]);
     setBackups(bs);
     setGdriveReady(!!gc?.connected || !!gf?.destination);
     setFiles(fs);
     setRememberedStages(remembered);
+    setSampleSettingsState(samples);
+    setSchedule(sched);
   }, [p.id]);
 
   useEffect(() => {
@@ -140,69 +148,28 @@ export default function HistoryTab({
   // ── Shared backup execution ──────────────────────────────────────────────
 
   const runBackup = useCallback(
-    async (target: PendingBackup, stageFiles: StageFileInput[]) => {
+    async (
+      target: PendingBackup,
+      stageFiles: StageFileInput[],
+      samples: SampleSettings | null,
+    ) => {
       const busySetter = target.kind === "local" ? setLocalBusy : setGdriveBusy;
       const errSetter = target.kind === "local" ? setLocalErr : setGdriveErr;
-      const provider = target.kind === "local" ? "local" : "gdrive";
-      const stageKeys = [...selectedStages];
 
       errSetter(null);
       busySetter(true);
       try {
-        let result: BackupResult;
-        if (target.kind === "gdrive-api") {
-          result = await invoke<BackupResult>("backup_gdrive", {
-            filePath: p.filePath,
-            title: p.title,
-            projectId: p.id,
-            clientId: target.clientId,
-            lyrics: p.lyrics || null,
-            tabs: p.tabs || null,
-            todos: p.todos || null,
-            files: stageFiles,
-          });
-        } else {
-          result = await invoke<BackupResult>("backup_local", {
-            filePath: p.filePath,
-            title: p.title,
-            projectId: p.id,
-            destinationDir: target.destinationDir,
-            lyrics: p.lyrics || null,
-            tabs: p.tabs || null,
-            todos: p.todos || null,
-            files: stageFiles,
-          });
-        }
-        await insertBackup({
-          projectId: p.id,
-          provider,
-          destination: result.destination,
-          snapshotAt: Math.floor(Date.now() / 1000),
-          status: result.status,
-          sizeBytes: result.sizeBytes,
-          checksum: result.checksum,
-          errorMsg: null,
-          manifestJson: result.manifestJson,
-          stages: JSON.stringify(stageKeys),
-          missingCount: result.missingCount,
-        });
+        const outcome = await runProjectBackup(
+          p,
+          target,
+          stageFiles,
+          [...selectedStages],
+          samples,
+          { insertBackup },
+        );
+        if (outcome.status === "failed") errSetter(outcome.error);
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        errSetter(msg);
-        await insertBackup({
-          projectId: p.id,
-          provider,
-          destination:
-            target.kind === "gdrive-api" ? "" : target.destinationDir,
-          snapshotAt: Math.floor(Date.now() / 1000),
-          status: "failed",
-          sizeBytes: null,
-          checksum: null,
-          errorMsg: msg,
-          manifestJson: null,
-          stages: JSON.stringify(stageKeys),
-          missingCount: null,
-        });
+        errSetter(e instanceof Error ? e.message : String(e));
       } finally {
         busySetter(false);
         await reload();
@@ -213,16 +180,19 @@ export default function HistoryTab({
 
   const startBackup = useCallback(
     async (target: PendingBackup) => {
-      if (stageGroups.length === 0) {
-        await runBackup(target, []);
+      const samples = sampleSettings ?? (await getSampleSettings());
+      // Samples are only read from Ableton Sets, so only those get the choice.
+      if (stageGroups.length === 0 && !isAbleton) {
+        await runBackup(target, [], samples);
         return;
       }
       setSelectedStages(
         new Set(resolveStageSelection(stageGroups, rememberedStages)),
       );
+      setIncludeSamples(samples.include);
       setPending(target);
     },
-    [stageGroups, rememberedStages, runBackup],
+    [stageGroups, rememberedStages, runBackup, sampleSettings, isAbleton],
   );
 
   const confirmStagePicker = useCallback(async () => {
@@ -230,11 +200,39 @@ export default function HistoryTab({
     const target = pending;
     setPending(null);
     await setStageSelection([...selectedStages]);
+    const base = sampleSettings ?? (await getSampleSettings());
+    const samples = { ...base, include: isAbleton && includeSamples };
+    // Remember the choice, as the stage selection is remembered.
+    if (isAbleton && base.include !== includeSamples) {
+      await setSampleSettings({ ...base, include: includeSamples });
+    }
     const stageFiles = files
       .filter((f) => selectedStages.has(stageKey(f)))
       .map(toStageFileInput);
-    await runBackup(target, stageFiles);
-  }, [pending, selectedStages, files, runBackup]);
+    await runBackup(target, stageFiles, samples);
+  }, [
+    pending,
+    selectedStages,
+    files,
+    runBackup,
+    sampleSettings,
+    includeSamples,
+    isAbleton,
+  ]);
+
+  const inSchedule =
+    schedule?.scope.kind === "selected" &&
+    schedule.scope.projectIds.includes(p.id);
+
+  const toggleInSchedule = useCallback(async () => {
+    const latest = await getBackupSchedule();
+    const next = {
+      ...latest,
+      scope: toggleSelectedProject(latest.scope, p.id, !inSchedule),
+    };
+    await setBackupSchedule(next);
+    setSchedule(next);
+  }, [p.id, inSchedule]);
 
   const toggleStage = (key: string) => {
     setSelectedStages((prev) => {
@@ -335,6 +333,29 @@ export default function HistoryTab({
               </span>
             </label>
           ))}
+          {isAbleton && (
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12,
+                color: "var(--text-1)",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={includeSamples}
+                onChange={() => setIncludeSamples((v) => !v)}
+              />
+              <span style={{ flex: 1 }}>Samples used by the project</span>
+              {sampleSettings?.maxTotalBytes != null && (
+                <span style={{ color: "var(--text-3)", fontSize: 11 }}>
+                  up to {fmtSize(sampleSettings.maxTotalBytes)}
+                </span>
+              )}
+            </label>
+          )}
           <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
             <button className="tb-btn primary" onClick={confirmStagePicker}>
               Back up now
@@ -382,6 +403,31 @@ export default function HistoryTab({
             Google Drive not connected — configure in{" "}
             <b style={{ color: "var(--text-2)" }}>Settings</b>.
           </div>
+        )}
+
+        {schedule?.scope.kind === "selected" && (
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 12,
+              color: "var(--text-2)",
+              padding: "2px",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={inSchedule}
+              onChange={() => void toggleInSchedule()}
+            />
+            Include in scheduled backups
+            {!schedule.enabled && (
+              <span style={{ color: "var(--text-3)", fontSize: 11 }}>
+                (schedule is off)
+              </span>
+            )}
+          </label>
         )}
       </div>
 

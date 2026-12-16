@@ -21,6 +21,7 @@ import SettingsModal from "./components/settings/SettingsModal";
 import { useProjects, useFilteredProjects } from "./hooks/useProjects";
 import { useScanner } from "./hooks/useScanner";
 import { useWatcher } from "./hooks/useWatcher";
+import { useBackupScheduler } from "./hooks/useBackupScheduler";
 import { adjacentProjectIds, isEditableTarget } from "./lib/project-view";
 import { getTags } from "./db/queries/tags";
 import { updateProjectField } from "./db/queries/projects";
@@ -103,6 +104,7 @@ export default function App() {
     if (scanError) showToast(`Scan error: ${scanError}`);
   }, [scanError, showToast]);
   useWatcher(stableReload);
+  useBackupScheduler();
 
   useEffect(() => {
     reloadTags();

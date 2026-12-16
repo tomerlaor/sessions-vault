@@ -54,6 +54,7 @@ import type {
 import LyricsAiSettings from "./LyricsAiSettings";
 import LyricsCloudConsentModal from "../shared/LyricsCloudConsentModal";
 import Icon from "../shared/Icon";
+import BackupScheduleSection from "./BackupScheduleSection";
 
 interface Props {
   onClose: () => void;
@@ -765,6 +766,11 @@ export default function SettingsModal({ onClose }: Props) {
               )}
             </div>
           </section>
+
+          <div style={{ height: 1, background: "var(--line)" }} />
+
+          {/* ── Scheduled backups and samples ── */}
+          <BackupScheduleSection SectionTitle={SectionTitle} Hint={Hint} />
 
           <div style={{ height: 1, background: "var(--line)" }} />
 

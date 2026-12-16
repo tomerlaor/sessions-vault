@@ -1,4 +1,4 @@
-import { eq, desc } from "drizzle-orm";
+import { eq, desc, ne, max } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { getDb } from "../client";
 import { backups, backupConfigs, backupRestores } from "../schema";
@@ -9,6 +9,11 @@ import type {
   LocalConfig,
   GDriveConfig,
 } from "../../types";
+import {
+  parseSampleSettings,
+  type SampleSettings,
+} from "../../lib/backup-runner";
+import { parseSchedule, type BackupSchedule } from "../../lib/backup-schedule";
 
 export async function getBackups(projectId: string): Promise<BackupRecord[]> {
   const db = await getDb();
@@ -171,4 +176,60 @@ export async function setGDriveFolderConfig(
       target: backupConfigs.id,
       set: { configJson: JSON.stringify(config) },
     });
+}
+
+async function readConfigRow(id: string): Promise<string | null> {
+  const db = await getDb();
+  const rows = await db
+    .select()
+    .from(backupConfigs)
+    .where(eq(backupConfigs.id, id));
+  return rows[0]?.configJson ?? null;
+}
+
+async function writeConfigRow(id: string, json: string): Promise<void> {
+  const db = await getDb();
+  await db
+    .insert(backupConfigs)
+    .values({ id, configJson: json })
+    .onConflictDoUpdate({
+      target: backupConfigs.id,
+      set: { configJson: json },
+    });
+}
+
+export async function getSampleSettings(): Promise<SampleSettings> {
+  return parseSampleSettings(await readConfigRow("samples"));
+}
+
+export async function setSampleSettings(s: SampleSettings): Promise<void> {
+  await writeConfigRow("samples", JSON.stringify(s));
+}
+
+export async function getBackupSchedule(): Promise<BackupSchedule> {
+  return parseSchedule(await readConfigRow("schedule"));
+}
+
+export async function setBackupSchedule(s: BackupSchedule): Promise<void> {
+  await writeConfigRow("schedule", JSON.stringify(s));
+}
+
+/** Unix seconds of each project's last ok or partial backup per provider,
+ * keyed `${projectId}:${provider}`. */
+export async function getLastSuccessfulBackups(): Promise<Map<string, number>> {
+  const db = await getDb();
+  const rows = await db
+    .select({
+      projectId: backups.projectId,
+      provider: backups.provider,
+      at: max(backups.snapshotAt),
+    })
+    .from(backups)
+    .where(ne(backups.status, "failed"))
+    .groupBy(backups.projectId, backups.provider);
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    if (r.at != null) out.set(`${r.projectId}:${r.provider}`, Number(r.at));
+  }
+  return out;
 }
