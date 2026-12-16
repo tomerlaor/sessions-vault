@@ -1,5 +1,5 @@
 use crate::backup::restore::{RestoreOutcome, VerifyReport};
-use crate::backup::{self, BackupResult, StageFileInput};
+use crate::backup::{self, BackupResult, SampleOptions, StageFileInput};
 use crate::scanner::{self, ProjectMetadata};
 use std::path::Path;
 use tauri::{AppHandle, Emitter};
@@ -158,6 +158,7 @@ pub async fn backup_local(
     tabs: Option<String>,
     todos: Option<String>,
     files: Vec<StageFileInput>,
+    samples: Option<SampleOptions>,
 ) -> Result<BackupResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         backup::local::backup_to_local(
@@ -169,6 +170,7 @@ pub async fn backup_local(
             tabs.as_deref(),
             todos.as_deref(),
             &files,
+            samples.as_ref(),
         )
     })
     .await
@@ -210,6 +212,7 @@ pub async fn backup_gdrive(
     tabs: Option<String>,
     todos: Option<String>,
     files: Vec<StageFileInput>,
+    samples: Option<SampleOptions>,
 ) -> Result<BackupResult, String> {
     // Create zip in blocking thread
     let (zip_path, checksum, size_bytes, status, missing_count, manifest_json) =
@@ -218,7 +221,7 @@ pub async fn backup_gdrive(
             let title = title.clone();
             move || -> Result<_, String> {
                 let als = Path::new(&file_path);
-                let (zip, manifest) = backup::zip_project(
+                let (zip, manifest) = backup::zip_project_with_samples(
                     als,
                     &title,
                     &project_id,
@@ -226,6 +229,7 @@ pub async fn backup_gdrive(
                     tabs.as_deref(),
                     todos.as_deref(),
                     &files,
+                    samples.as_ref(),
                 )?;
                 let checksum = backup::checksum_file(&zip)?;
                 let size = std::fs::metadata(&zip).map_err(|e| e.to_string())?.len();

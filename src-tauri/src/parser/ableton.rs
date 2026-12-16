@@ -238,9 +238,27 @@ pub struct MediaReport {
     pub external: u32,
 }
 
-/// Counts the distinct samples a Live Set references, how many can't be found
-/// on disk, and how many live outside the Set's own project folder.
-pub fn inspect_media(path: &Path) -> Option<MediaReport> {
+/// One distinct sample a Live Set references, and where (if anywhere) it was
+/// found on disk.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleRef {
+    /// The reference as the Set stores it: the absolute `Path` when present,
+    /// otherwise the `RelativePath`.
+    pub original: String,
+    /// The file on disk, canonicalized when possible. `None` when it can't be
+    /// found, and always `None` for a network path (never probed).
+    pub resolved: Option<std::path::PathBuf>,
+    /// A UNC/device path. Never touched on disk (see `is_network_path`).
+    pub network: bool,
+    /// Found, but outside the Set's own project folder.
+    pub external: bool,
+}
+
+/// Lists the distinct samples a Live Set references (the `FileRef` directly
+/// under each `SampleRef`, never a clip's `OriginalFileRef`), resolving each
+/// against its absolute path first and then its path relative to the Set's
+/// folder. Returns `None` if the Set can't be read or parsed.
+pub fn collect_samples(path: &Path) -> Option<Vec<SampleRef>> {
     let file = std::fs::File::open(path).ok()?;
     let mut xml_bytes = Vec::new();
     GzDecoder::new(file)
@@ -264,7 +282,7 @@ pub fn inspect_media(path: &Path) -> Option<MediaReport> {
     let mut abs_path = String::new();
     let mut rel_path = String::new();
     let mut seen = std::collections::HashSet::new();
-    let mut report = MediaReport::default();
+    let mut refs = Vec::new();
 
     let note_value =
         |name: &str, e: &quick_xml::events::BytesStart, abs: &mut String, rel: &mut String| {
@@ -311,26 +329,14 @@ pub fn inspect_media(path: &Path) -> Option<MediaReport> {
                     } else {
                         abs_path.clone()
                     };
-                    if !key.is_empty() && seen.insert(key) {
-                        report.total += 1;
-                        if is_network_path(&abs_path) || is_network_path(&rel_path) {
-                            report.external += 1;
-                            stack.pop();
-                            continue;
-                        }
-                        let candidates = [
-                            (!abs_path.is_empty()).then(|| std::path::PathBuf::from(&abs_path)),
-                            (!rel_path.is_empty()).then(|| project_dir.join(&rel_path)),
-                        ];
-                        match candidates.into_iter().flatten().find(|c| c.exists()) {
-                            None => report.missing += 1,
-                            Some(found) => {
-                                let found = found.canonicalize().unwrap_or(found);
-                                if !found.starts_with(&project_root) {
-                                    report.external += 1;
-                                }
-                            }
-                        }
+                    if !key.is_empty() && seen.insert(key.clone()) {
+                        refs.push(resolve_sample(
+                            key,
+                            &abs_path,
+                            &rel_path,
+                            project_dir,
+                            &project_root,
+                        ));
                     }
                 }
                 stack.pop();
@@ -338,6 +344,64 @@ pub fn inspect_media(path: &Path) -> Option<MediaReport> {
             Ok(Event::Eof) => break,
             Err(_) => return None,
             _ => {}
+        }
+    }
+    Some(refs)
+}
+
+fn resolve_sample(
+    original: String,
+    abs_path: &str,
+    rel_path: &str,
+    project_dir: &Path,
+    project_root: &Path,
+) -> SampleRef {
+    if is_network_path(abs_path) || is_network_path(rel_path) {
+        return SampleRef {
+            original,
+            resolved: None,
+            network: true,
+            external: true,
+        };
+    }
+    let candidates = [
+        (!abs_path.is_empty()).then(|| std::path::PathBuf::from(abs_path)),
+        (!rel_path.is_empty()).then(|| project_dir.join(rel_path)),
+    ];
+    match candidates.into_iter().flatten().find(|c| c.exists()) {
+        None => SampleRef {
+            original,
+            resolved: None,
+            network: false,
+            external: false,
+        },
+        Some(found) => {
+            let found = found.canonicalize().unwrap_or(found);
+            let external = !found.starts_with(project_root);
+            SampleRef {
+                original,
+                resolved: Some(found),
+                network: false,
+                external,
+            }
+        }
+    }
+}
+
+/// Counts the distinct samples a Live Set references, how many can't be found
+/// on disk, and how many live outside the Set's own project folder. Network
+/// paths are never probed and count as external.
+pub fn inspect_media(path: &Path) -> Option<MediaReport> {
+    let refs = collect_samples(path)?;
+    let mut report = MediaReport {
+        total: refs.len() as u32,
+        ..MediaReport::default()
+    };
+    for r in &refs {
+        if r.external {
+            report.external += 1;
+        } else if r.resolved.is_none() {
+            report.missing += 1;
         }
     }
     Some(report)

@@ -51,6 +51,19 @@ pub struct StageFileInput {
     pub is_final: bool,
 }
 
+/// Whether and how to include the samples a project references. `None` where
+/// it's taken means "don't include samples".
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SampleOptions {
+    /// Stop adding samples once their total would pass this many bytes; the
+    /// rest are listed in `manifest.missing` as skipped. `None` = no limit.
+    pub max_total_bytes: Option<u64>,
+}
+
+/// The manifest `stage` value for sample entries (and missing samples).
+pub const SAMPLE_STAGE: &str = "sample";
+
 /// Wraps a `Read` and feeds every chunk through a running SHA-256 digest, so a
 /// file can be hashed while it streams into the zip (or out of it, during
 /// restore) without a second read pass.
@@ -181,13 +194,8 @@ fn add_hashed_entry(
     })
 }
 
-/// Creates a manifest-based backup archive: the `.als` file, its `.dawmgr`
-/// sidecar (if present), optional lyrics/tabs/todos text, the selected stage
-/// files (each hashed while it streams in), and a `manifest.json` covering all
-/// of the above. Files that are missing or unreadable are recorded in
-/// `manifest.missing` instead of failing the whole backup.
-///
-/// The zip is placed in the system temp dir; the caller is responsible for cleanup.
+/// `zip_project_with_samples` without samples: the shorter form the tests use.
+#[cfg(test)]
 pub fn zip_project(
     als_path: &Path,
     title: &str,
@@ -196,6 +204,41 @@ pub fn zip_project(
     tabs: Option<&str>,
     todos: Option<&str>,
     stage_files: &[StageFileInput],
+) -> Result<(PathBuf, Manifest), String> {
+    zip_project_with_samples(
+        als_path,
+        title,
+        project_id,
+        lyrics,
+        tabs,
+        todos,
+        stage_files,
+        None,
+    )
+}
+
+/// Creates a manifest-based backup archive: the `.als` file, its `.dawmgr`
+/// sidecar (if present), optional lyrics/tabs/todos text, the selected stage
+/// files (each hashed while it streams in), and a `manifest.json` covering all
+/// of the above. Files that are missing or unreadable are recorded in
+/// `manifest.missing` instead of failing the whole backup.
+///
+/// When `samples` is `Some`, the audio files the project references are added
+/// too: samples inside the project folder keep their relative path under
+/// `project/`, so the restored folder opens in Live as-is; samples elsewhere go
+/// to `samples/external/`. See `add_samples` for what is skipped.
+///
+/// The zip is placed in the system temp dir; the caller is responsible for cleanup.
+#[allow(clippy::too_many_arguments)]
+pub fn zip_project_with_samples(
+    als_path: &Path,
+    title: &str,
+    project_id: &str,
+    lyrics: Option<&str>,
+    tabs: Option<&str>,
+    todos: Option<&str>,
+    stage_files: &[StageFileInput],
+    samples: Option<&SampleOptions>,
 ) -> Result<(PathBuf, Manifest), String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -324,6 +367,17 @@ pub fn zip_project(
         }
     }
 
+    if let Some(opts) = samples {
+        add_samples(
+            &mut zip,
+            als_path,
+            opts,
+            &mut files,
+            &mut missing,
+            &mut used_names,
+        );
+    }
+
     let manifest = Manifest {
         schema: 1,
         project: ManifestProject {
@@ -345,6 +399,137 @@ pub fn zip_project(
 
     zip.finish().map_err(|e| e.to_string())?;
     Ok((zip_path, manifest))
+}
+
+fn is_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn missing_sample(missing: &mut Vec<ManifestMissing>, original_path: &str, reason: &str) {
+    missing.push(ManifestMissing {
+        original_path: original_path.to_string(),
+        stage: Some(SAMPLE_STAGE.to_string()),
+        reason: reason.to_string(),
+    });
+}
+
+/// Adds the samples an Ableton Set references. Only Ableton is supported (no
+/// other DAW's sample list is parsed yet), so other projects get nothing.
+/// Each sample that is referenced but not added goes into `missing`, which
+/// makes the backup `partial`:
+/// - network (UNC) paths: never probed, as in `inspect_media`
+/// - samples not found on disk
+/// - files that aren't audio (an `.als` from elsewhere can point anywhere, so
+///   only audio extensions are ever copied into a backup)
+/// - samples past `max_total_bytes`
+fn add_samples(
+    zip: &mut ZipWriter<File>,
+    als_path: &Path,
+    opts: &SampleOptions,
+    files: &mut Vec<ManifestFile>,
+    missing: &mut Vec<ManifestMissing>,
+    used_names: &mut HashMap<String, u32>,
+) {
+    let is_als = als_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("als"));
+    if !is_als {
+        return;
+    }
+    let Some(refs) = crate::parser::ableton::collect_samples(als_path) else {
+        missing_sample(
+            missing,
+            &als_path.to_string_lossy(),
+            "could not read the project's sample list",
+        );
+        return;
+    };
+
+    let project_dir = als_path.parent().unwrap_or(Path::new("/"));
+    let project_root = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let sidecar_prefix = als_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|stem| format!("{stem}.dawmgr/"));
+
+    let mut added: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut total: u64 = 0;
+
+    for r in refs {
+        if r.network {
+            missing_sample(missing, &r.original, "network path; not backed up");
+            continue;
+        }
+        let Some(found) = r.resolved else {
+            missing_sample(missing, &r.original, "not found on disk");
+            continue;
+        };
+        if !found.is_file() || !is_audio_file(&found) {
+            missing_sample(missing, &r.original, "not an audio file; skipped");
+            continue;
+        }
+        if !added.insert(found.clone()) {
+            continue;
+        }
+
+        let rel = if r.external {
+            None
+        } else {
+            found
+                .strip_prefix(&project_root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        };
+        // Already in the archive as part of the sidecar folder.
+        if let (Some(rel), Some(prefix)) = (&rel, &sidecar_prefix) {
+            if rel.starts_with(prefix.as_str()) {
+                continue;
+            }
+        }
+
+        let size = match std::fs::metadata(&found) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                missing_sample(missing, &r.original, &e.to_string());
+                continue;
+            }
+        };
+        if let Some(max) = opts.max_total_bytes {
+            if total.saturating_add(size) > max {
+                missing_sample(missing, &r.original, "skipped: over the sample size limit");
+                continue;
+            }
+        }
+
+        let archive_path = match rel {
+            Some(rel) => format!("project/{rel}"),
+            None => {
+                let name = found
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sample");
+                let dir_key = "samples/external";
+                format!("{dir_key}/{}", dedup_name(used_names, dir_key, name))
+            }
+        };
+        let meta = EntryMeta {
+            stage: Some(SAMPLE_STAGE.to_string()),
+            ..EntryMeta::default()
+        };
+        match add_hashed_entry(zip, &archive_path, &found.to_string_lossy(), size, meta) {
+            Ok(entry) => {
+                total += size;
+                files.push(entry);
+            }
+            Err(e) => missing_sample(missing, &r.original, &e),
+        }
+    }
 }
 
 pub fn checksum_file(path: &Path) -> Result<String, String> {
@@ -585,6 +770,215 @@ mod tests {
             assert!(!entry.name().contains("ai-traces"));
         }
 
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    fn write_als(dir: &Path, name: &str, sample_refs: &[(&str, &str)]) -> PathBuf {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        let clips: String = sample_refs
+            .iter()
+            .map(|(abs, rel)| {
+                format!(
+                    r#"<AudioClip><SampleRef><FileRef><RelativePath Value="{rel}" /><Path Value="{abs}" /></FileRef></SampleRef></AudioClip>"#
+                )
+            })
+            .collect();
+        let xml = format!(
+            r#"<?xml version="1.0"?><Ableton MajorVersion="11"><LiveSet>{clips}</LiveSet></Ableton>"#
+        );
+        let path = dir.join(name);
+        let mut enc = GzEncoder::new(File::create(&path).unwrap(), Compression::default());
+        enc.write_all(xml.as_bytes()).unwrap();
+        enc.finish().unwrap();
+        path
+    }
+
+    fn sample_entries(manifest: &Manifest) -> Vec<&ManifestFile> {
+        manifest
+            .files
+            .iter()
+            .filter(|f| f.stage.as_deref() == Some(SAMPLE_STAGE))
+            .collect()
+    }
+
+    #[test]
+    fn samples_are_left_out_unless_asked_for() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("Samples/Imported")).unwrap();
+        write_file(&project.path().join("Samples/Imported"), "in.wav", b"in");
+        let als = write_als(
+            project.path(),
+            "song.als",
+            &[("", "Samples/Imported/in.wav")],
+        );
+
+        let (zip_path, manifest) =
+            zip_project(&als, "Song", "proj-1", None, None, None, &[]).unwrap();
+        assert!(sample_entries(&manifest).is_empty());
+        assert!(!manifest.is_partial());
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[test]
+    fn samples_inside_outside_missing_and_non_audio() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("Samples/Imported")).unwrap();
+        write_file(
+            &project.path().join("Samples/Imported"),
+            "in.wav",
+            b"inside",
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = write_file(elsewhere.path(), "kick.aif", b"outside");
+        let not_audio = write_file(elsewhere.path(), "secret.txt", b"nope");
+        let als = write_als(
+            project.path(),
+            "song.als",
+            &[
+                ("/gone/elsewhere.wav", "Samples/Imported/in.wav"),
+                (outside.to_str().unwrap(), ""),
+                ("/definitely/missing.wav", ""),
+                (not_audio.to_str().unwrap(), ""),
+                (r"\\host\share\net.wav", ""),
+            ],
+        );
+
+        let opts = SampleOptions::default();
+        let (zip_path, manifest) =
+            zip_project_with_samples(&als, "Song", "proj-1", None, None, None, &[], Some(&opts))
+                .unwrap();
+
+        let samples = sample_entries(&manifest);
+        let paths: Vec<&str> = samples.iter().map(|f| f.archive_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "project/Samples/Imported/in.wav",
+                "samples/external/kick.aif"
+            ]
+        );
+        assert_eq!(samples[0].sha256, hex::encode(Sha256::digest(b"inside")));
+
+        assert!(manifest.is_partial());
+        let reasons: Vec<(&str, &str)> = manifest
+            .missing
+            .iter()
+            .map(|m| (m.original_path.as_str(), m.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ("/definitely/missing.wav", "not found on disk"),
+                (not_audio.to_str().unwrap(), "not an audio file; skipped"),
+                (r"\\host\share\net.wav", "network path; not backed up"),
+            ]
+        );
+        assert!(manifest
+            .missing
+            .iter()
+            .all(|m| m.stage.as_deref() == Some(SAMPLE_STAGE)));
+
+        // The zip really holds the bytes, and never the non-audio file.
+        let mut zip = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let mut buf = String::new();
+        zip.by_name("samples/external/kick.aif")
+            .unwrap()
+            .read_to_string(&mut buf)
+            .unwrap();
+        assert_eq!(buf, "outside");
+        assert!(zip.by_name("samples/external/secret.txt").is_err());
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[test]
+    fn sample_size_limit_skips_what_does_not_fit() {
+        let project = tempfile::tempdir().unwrap();
+        let big = write_file(project.path(), "big.wav", &[0u8; 100]);
+        let small = write_file(project.path(), "small.wav", &[0u8; 10]);
+        let als = write_als(
+            project.path(),
+            "song.als",
+            &[(big.to_str().unwrap(), ""), (small.to_str().unwrap(), "")],
+        );
+
+        let opts = SampleOptions {
+            max_total_bytes: Some(50),
+        };
+        let (zip_path, manifest) =
+            zip_project_with_samples(&als, "Song", "proj-1", None, None, None, &[], Some(&opts))
+                .unwrap();
+
+        let paths: Vec<&str> = sample_entries(&manifest)
+            .iter()
+            .map(|f| f.archive_path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["project/small.wav"]);
+        assert_eq!(manifest.missing.len(), 1);
+        assert_eq!(
+            manifest.missing[0].reason,
+            "skipped: over the sample size limit"
+        );
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[test]
+    fn unreadable_set_is_reported_and_non_ableton_projects_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = SampleOptions::default();
+
+        let broken = write_file(dir.path(), "broken.als", b"not gzip");
+        let (zip_path, manifest) = zip_project_with_samples(
+            &broken,
+            "Song",
+            "proj-1",
+            None,
+            None,
+            None,
+            &[],
+            Some(&opts),
+        )
+        .unwrap();
+        assert_eq!(manifest.missing.len(), 1);
+        assert_eq!(
+            manifest.missing[0].reason,
+            "could not read the project's sample list"
+        );
+        let _ = std::fs::remove_file(&zip_path);
+
+        let logic = write_file(dir.path(), "song.logicx", b"logic");
+        let (zip_path, manifest) =
+            zip_project_with_samples(&logic, "Song", "proj-1", None, None, None, &[], Some(&opts))
+                .unwrap();
+        assert!(manifest.missing.is_empty());
+        assert!(sample_entries(&manifest).is_empty());
+        let _ = std::fs::remove_file(&zip_path);
+    }
+
+    #[test]
+    fn restored_backup_puts_project_samples_back_beside_the_set() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("Samples/Recorded")).unwrap();
+        write_file(&project.path().join("Samples/Recorded"), "vox.wav", b"vox");
+        let als = write_als(
+            project.path(),
+            "song.als",
+            &[("", "Samples/Recorded/vox.wav")],
+        );
+
+        let opts = SampleOptions::default();
+        let (zip_path, _m) =
+            zip_project_with_samples(&als, "Song", "proj-1", None, None, None, &[], Some(&opts))
+                .unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        let outcome = restore::restore_archive(&zip_path, dest.path(), |_, _, _| {}).unwrap();
+        assert_eq!(outcome.mismatch_count + outcome.error_count, 0);
+        assert!(dest.path().join("project/song.als").exists());
+        assert_eq!(
+            std::fs::read(dest.path().join("project/Samples/Recorded/vox.wav")).unwrap(),
+            b"vox"
+        );
         let _ = std::fs::remove_file(&zip_path);
     }
 

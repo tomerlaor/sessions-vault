@@ -6,6 +6,8 @@
 
 * rename the app from SessionsVault to SeshKi (display name only; package/crate names, bundle identifier, and keychain service names are unchanged). Upgrading from SessionsVault? Delete SessionsVault.app from Applications after installing SeshKi. Your projects, settings and keys carry over automatically — the bundle identifier is unchanged, so the data stays in place.
 * replace the arrangement-bar mark with the new SeshKi waveform logo across the app icon, titlebar, About window, and favicon.
+* scheduled backups: back up all projects, projects with a tag, or picked projects daily or weekly to the local folder and/or Google Drive, while the app is open (a missed run catches up after launch; unchanged projects are skipped). Uses the same backup as the History tab's buttons.
+* include the samples an Ableton project uses in its backup (on by default, 2 GB cap per project, configurable in Settings). Samples inside the project folder restore beside the Set; others go to `samples/external/`. Missing, network, non-audio and over-limit samples are listed and mark the backup partial.
 
 ### Build
 
