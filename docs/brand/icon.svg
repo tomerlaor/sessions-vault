@@ -1,25 +1,34 @@
-<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <!-- Dark rounded square background -->
-  <rect width="512" height="512" rx="112" fill="#1a1a1a"/>
-
-  <!-- Arrangement-view bars mark, centered with padding -->
-  <!-- Track 1 -->
-  <rect x="72"  y="108" width="258" height="52" rx="12" fill="#ff5a00"/>
-  <rect x="348" y="108" width="92"  height="52" rx="12" fill="#ff5a00" opacity="0.28"/>
-
-  <!-- Track 2 -->
-  <rect x="72"  y="178" width="128" height="52" rx="12" fill="#2a2a2a"/>
-  <rect x="216" y="178" width="224" height="52" rx="12" fill="#2a2a2a"/>
-
-  <!-- Track 3 -->
-  <rect x="72"  y="248" width="192" height="52" rx="12" fill="#ff5a00" opacity="0.62"/>
-  <rect x="280" y="248" width="160" height="52" rx="12" fill="#2a2a2a"/>
-
-  <!-- Track 4 -->
-  <rect x="72"  y="318" width="86"  height="52" rx="12" fill="#2a2a2a"/>
-  <rect x="174" y="318" width="266" height="52" rx="12" fill="#ff5a00" opacity="0.88"/>
-
-  <!-- Track 5 -->
-  <rect x="72"  y="388" width="154" height="52" rx="12" fill="#ff5a00" opacity="0.38"/>
-  <rect x="242" y="388" width="198" height="52" rx="12" fill="#2a2a2a"/>
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1024" height="1024" viewBox="0 0 1024 1024"
+     role="img" aria-label="SeshKi">
+  <title>SeshKi</title>
+  <desc>macOS app icon: orange waveform in a dark rounded square.</desc>
+  <defs>
+    <linearGradient id="icon-face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#242424"/>
+      <stop offset="100%" stop-color="#1A1A1A"/>
+    </linearGradient>
+    <linearGradient id="icon-edge" x1="0.15" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="184.33"
+        fill="url(#icon-face)"/>
+  <rect x="103.5" y="103.5" width="817.0" height="817.0"
+        rx="182.76" fill="none" stroke="url(#icon-edge)" stroke-width="3"/>
+  <path d="
+      M 212.00 566.60
+      C 237.70 549.74  267.81 477.20  290.00 482.60
+      C 313.81 488.40  334.82 617.91  350.00 600.20
+      C 370.82 575.91  372.94 346.20  398.00 356.60
+      C 426.94 368.60  474.00 667.40  512.00 667.40
+      C 550.00 667.40  597.06 368.60  626.00 356.60
+      C 651.06 346.20  653.18 575.91  674.00 600.20
+      C 689.18 617.91  710.19 488.40  734.00 482.60
+      C 756.19 477.20  786.30 549.74  812.00 566.60"
+        fill="none" stroke="#FF6B35" stroke-width="52"
+        stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
