@@ -3,6 +3,7 @@ import {
   useMemo,
   useRef,
   useEffect,
+  useLayoutEffect,
   useImperativeHandle,
   forwardRef,
 } from "react";
@@ -17,7 +18,11 @@ import { getAIConfigWithoutKey } from "../../../db/queries/ai";
 import { clearStyleMemory } from "../../../db/queries/lyrics-ai";
 import { resolveFeatureConfig } from "../../../lib/ai";
 import { aiBadgeLabel } from "../../../lib/lyrics-privacy";
-import { keydownAction, lyricsCycleDirection } from "../../../lib/lyrics-ai";
+import {
+  isAtLineEnd,
+  keydownAction,
+  lyricsCycleDirection,
+} from "../../../lib/lyrics-ai";
 import type { Project, AIConfig, LyricSuggestionMode } from "../../../types";
 import LyricsAiOverlay, { type LyricsAiOverlayHandle } from "./LyricsAiOverlay";
 
@@ -25,6 +30,7 @@ interface Props {
   project: Project;
   onUpdate: (field: string, value: unknown) => void;
   onSaveStateChange?: (state: SaveState) => void;
+  onOpenSettings?: () => void;
 }
 
 const AUTOSAVE_DELAY_MS = 500;
@@ -47,6 +53,56 @@ function extractUniqueChords(text: string): string[] {
 
 function detectRtl(text: string) {
   return /[֐-׿؀-ۿ]/.test(text);
+}
+
+// R7 (#80) §4.5: insert through the textarea's native undo stack —
+// document.execCommand("insertText", ...) participates in the browser's
+// own undo as one step, unlike a React value replace. Falls back to
+// setRangeText + a manually dispatched "input" event (picked up by
+// React's onChange the same way) only if execCommand is unavailable.
+function insertAtSelection(ta: HTMLTextAreaElement, text: string) {
+  const ok =
+    typeof document.execCommand === "function" &&
+    document.execCommand("insertText", false, text);
+  if (ok) return;
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  ta.setRangeText(text, start, end, "end");
+  ta.dispatchEvent(
+    new InputEvent("input", {
+      bubbles: true,
+      data: text,
+      inputType: "insertText",
+    }),
+  );
+}
+
+// R7 (#80) §4.4: what the textarea's onChange diffs against to decide
+// consume vs. dismiss for ordinary typing/paste — the text inserted at
+// the previous (collapsed) caret, or null when this edit wasn't a plain
+// insertion there (a deletion, a replaced selection, ...), which the
+// caller treats as "nothing to consume".
+function insertedTextSinceLastEdit(
+  prevValue: string,
+  prevSelectionStart: number,
+  nextValue: string,
+  nextSelectionStart: number,
+): string | null {
+  const insertedLength = nextSelectionStart - prevSelectionStart;
+  if (insertedLength <= 0) return null;
+  if (nextValue.length - prevValue.length !== insertedLength) return null;
+  if (
+    nextValue.slice(0, prevSelectionStart) !==
+    prevValue.slice(0, prevSelectionStart)
+  ) {
+    return null;
+  }
+  if (
+    nextValue.slice(nextSelectionStart) !== prevValue.slice(prevSelectionStart)
+  ) {
+    return null;
+  }
+  return nextValue.slice(prevSelectionStart, nextSelectionStart);
 }
 
 interface Segment {
@@ -175,7 +231,7 @@ export interface LyricsTabHandle {
 }
 
 function LyricsTab(
-  { project: p, onUpdate, onSaveStateChange }: Props,
+  { project: p, onUpdate, onSaveStateChange, onOpenSettings }: Props,
   ref: React.Ref<LyricsTabHandle>,
 ) {
   const [editing, setEditing] = useState(false);
@@ -184,11 +240,28 @@ function LyricsTab(
   const [rtlOverride, setRtlOverride] = useState<boolean | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const overlayRef = useRef<LyricsAiOverlayHandle>(null);
+  // R7 (#80) §4.4/§6: true between compositionstart/compositionend — gates
+  // onChange's consume/dismiss diff so an in-progress IME glyph isn't
+  // treated as the final typed character.
+  const isComposingRef = useRef(false);
+  // True only inside handleOverlayInsert's insertAtSelection call — see
+  // its comment for why onChange's consume/dismiss diff must not re-run
+  // for that nested, synchronously re-entrant native "input" event.
+  const suppressConsumeRef = useRef(false);
   const [selectionStart, setSelectionStart] = useState(0);
   const [selectionEnd, setSelectionEnd] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
+  const [scrollLeft, setScrollLeft] = useState(0);
+  // R7 (#80): the textarea's computed style, mirrored for the ghost
+  // backdrop so its typography/box metrics can't drift from the real
+  // thing under zoom or a font change — see the layout effect below.
+  const [mirrorStyle, setMirrorStyle] = useState<React.CSSProperties>({});
+  const [mirrorReady, setMirrorReady] = useState(false);
   const [contextDraft, setContextDraft] = useState(p.lyricsContext ?? "");
   const [aiConfig, setAiConfig] = useState<AIConfig | null>(null);
+  // R7 (#80): the AI error, reported up by the overlay — rendered in the
+  // toolbar's status area (below) instead of a banner over the lyrics.
+  const [aiErrorMsg, setAiErrorMsg] = useState<string | null>(null);
 
   // Follow the project when switching songs.
   useEffect(
@@ -228,6 +301,46 @@ function LyricsTab(
   const text = p.lyrics ?? "";
   const autoRtl = useMemo(() => detectRtl(text || draft), [text, draft]);
   const rtl = rtlOverride !== null ? rtlOverride : autoRtl;
+
+  // R7 (#80) §4.3: mirror the textarea's REAL computed style for the ghost
+  // backdrop instead of hardcoding it, so it can't drift under zoom or a
+  // font substitution. Re-measures on mount/edit-start, on an RTL toggle
+  // (direction/textAlign), and on any resize of the textarea itself
+  // (covers window resize and zoom — both change its layout box).
+  useLayoutEffect(() => {
+    if (!editing) return;
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const sync = () => {
+      const cs = window.getComputedStyle(ta);
+      setMirrorStyle({
+        fontFamily: cs.fontFamily,
+        fontSize: cs.fontSize,
+        fontWeight: cs.fontWeight,
+        fontStyle: cs.fontStyle,
+        lineHeight: cs.lineHeight,
+        letterSpacing: cs.letterSpacing,
+        padding: cs.padding,
+        boxSizing: cs.boxSizing as React.CSSProperties["boxSizing"],
+        width: cs.width,
+        whiteSpace: cs.whiteSpace as React.CSSProperties["whiteSpace"],
+        overflowWrap: cs.overflowWrap as React.CSSProperties["overflowWrap"],
+        wordWrap: cs.wordWrap as React.CSSProperties["wordWrap"],
+        tabSize: cs.tabSize,
+        direction: cs.direction as React.CSSProperties["direction"],
+        textAlign: cs.textAlign as React.CSSProperties["textAlign"],
+      });
+      setMirrorReady(true);
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(ta);
+    window.addEventListener("resize", sync);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", sync);
+    };
+  }, [editing, rtl]);
 
   const onSaveStateChangeRef = useRef(onSaveStateChange);
   onSaveStateChangeRef.current = onSaveStateChange;
@@ -302,38 +415,37 @@ function LyricsTab(
     persistValue(draft);
   };
 
+  // R7 (#80) §4.5: insert via the textarea's own undo stack instead of a
+  // commitDraft() full value replace (which wiped native undo — ⌘Z
+  // couldn't take back a bad accept without also eating earlier lyric
+  // edits). `suggestion` is always the exact literal text to insert —
+  // including next_line's leading "\n", already decided by the overlay —
+  // so this only has to pick WHERE: the real selection for "alternative",
+  // the collapsed caret otherwise (next_line's caret already sits at the
+  // line end by the time that mode can trigger). The resulting native
+  // "input" event is what the textarea's onChange below reacts to; this
+  // does not touch React state itself.
   const handleOverlayInsert = (
     suggestion: string,
     mode: LyricSuggestionMode,
   ) => {
     const ta = textareaRef.current;
-    const lineEnd = draft.indexOf("\n", selectionStart);
-    const insertAt = lineEnd === -1 ? draft.length : lineEnd;
-    let next: string;
-    if (mode === "completion" || mode === "next_word") {
-      next =
-        draft.slice(0, selectionStart) +
-        suggestion +
-        draft.slice(selectionStart);
-    } else if (mode === "alternative") {
-      next =
-        draft.slice(0, selectionStart) + suggestion + draft.slice(selectionEnd);
-    } else {
-      // next_line: insert after current line
-      next =
-        draft.slice(0, insertAt) + "\n" + suggestion + draft.slice(insertAt);
-    }
-    commitDraft(next);
-    if (ta) {
-      requestAnimationFrame(() => {
-        const newCursor =
-          mode === "next_line"
-            ? insertAt + 1 + suggestion.length
-            : selectionStart + suggestion.length;
-        ta.focus();
-        ta.setSelectionRange(newCursor, newCursor);
-      });
-    }
+    if (!ta) return;
+    ta.focus();
+    ta.setSelectionRange(
+      selectionStart,
+      mode === "alternative" ? selectionEnd : selectionStart,
+    );
+    // insertAtSelection fires a native "input" event synchronously, which
+    // re-enters the textarea's onChange below (same element) while this
+    // accept is already underway — suppress its consume/dismiss diff for
+    // that one nested call so a Tab/→ accept doesn't get re-classified as
+    // a (second) full prefix-consume and double-log the acceptance.
+    suppressConsumeRef.current = true;
+    insertAtSelection(ta, suggestion);
+    suppressConsumeRef.current = false;
+    setSelectionStart(ta.selectionStart);
+    setSelectionEnd(ta.selectionEnd);
   };
 
   const insertChord = (chord: string) => {
@@ -387,6 +499,19 @@ function LyricsTab(
             {saveState === "error" && (
               <button onClick={retrySave} style={{ color: "var(--red)" }}>
                 Retry
+              </button>
+            )}
+          </span>
+        )}
+        {editing && aiErrorMsg && (
+          // R7 (#80): the AI error used to paint a banner over the first
+          // line of lyrics — it lives here now, same place as "Couldn't
+          // save", and never covers the text.
+          <span className="lyrics-save-status error">
+            ⚠ AI error: {aiErrorMsg}
+            {onOpenSettings && (
+              <button onClick={onOpenSettings} style={{ color: "var(--red)" }}>
+                Settings
               </button>
             )}
           </span>
@@ -515,8 +640,12 @@ function LyricsTab(
               selectionStart={selectionStart}
               selectionEnd={selectionEnd}
               scrollTop={scrollTop}
+              scrollLeft={scrollLeft}
+              mirrorStyle={mirrorStyle}
+              mirrorReady={mirrorReady}
               project={p}
               onInsert={handleOverlayInsert}
+              onErrorChange={setAiErrorMsg}
             />
             <textarea
               ref={textareaRef}
@@ -533,13 +662,54 @@ function LyricsTab(
                 zIndex: 1,
               }}
               value={draft}
-              onChange={(e) => commitDraft(e.target.value)}
-              onBlur={() => autosaveRef.current.flush()}
-              onSelect={(e) => {
-                setSelectionStart(e.currentTarget.selectionStart);
-                setSelectionEnd(e.currentTarget.selectionEnd);
+              onChange={(e) => {
+                const nextValue = e.currentTarget.value;
+                // R7 (#80) §4.4/§6: typing, a matching paste, and an IME
+                // commit all land here as a plain value change — diff
+                // against the previous (collapsed) caret to find what was
+                // actually inserted and let the overlay decide consume vs.
+                // dismiss. Skipped mid-composition (isComposingRef) — the
+                // intermediate, not-yet-committed glyph isn't the decision
+                // to make; compositionEnd below re-runs it against the
+                // real committed string. Also skipped for a nested
+                // accept-triggered insert (suppressConsumeRef) — see
+                // handleOverlayInsert.
+                if (!isComposingRef.current && !suppressConsumeRef.current) {
+                  const inserted = insertedTextSinceLastEdit(
+                    draft,
+                    selectionStart,
+                    nextValue,
+                    e.currentTarget.selectionStart,
+                  );
+                  if (inserted !== null) {
+                    overlayRef.current?.consumeOrDismiss(inserted);
+                  }
+                }
+                commitDraft(nextValue);
               }}
-              onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+              onBlur={() => autosaveRef.current.flush()}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                isComposingRef.current = false;
+                overlayRef.current?.consumeOrDismiss(e.data);
+              }}
+              onSelect={(e) => {
+                const start = e.currentTarget.selectionStart;
+                const end = e.currentTarget.selectionEnd;
+                if (start !== end) {
+                  // R7 (#80) §4.1/§6: a selection fights the caret ghost's
+                  // highlight — take it down without logging a dismissal.
+                  overlayRef.current?.clearSuggestion();
+                }
+                setSelectionStart(start);
+                setSelectionEnd(end);
+              }}
+              onScroll={(e) => {
+                setScrollTop(e.currentTarget.scrollTop);
+                setScrollLeft(e.currentTarget.scrollLeft);
+              }}
               onKeyDown={(e) => {
                 // While 2+ candidates are showing, Option+[/Option+] (which
                 // type typographic quotes on a US Mac keyboard layout) are
@@ -554,13 +724,33 @@ function LyricsTab(
                       ? !!overlayRef.current?.cyclePrevCandidate()
                       : false;
 
-                const action = keydownAction(e, {
-                  hasSuggestion: !!overlayRef.current?.hasSuggestion(),
-                  cycled,
-                });
+                const action = keydownAction(
+                  {
+                    key: e.key,
+                    code: e.code,
+                    altKey: e.altKey,
+                    ctrlKey: e.ctrlKey,
+                    metaKey: e.metaKey,
+                    shiftKey: e.shiftKey,
+                    isComposing: e.nativeEvent.isComposing,
+                    keyCode: e.keyCode,
+                  },
+                  {
+                    hasSuggestion: !!overlayRef.current?.hasSuggestion(),
+                    cycled,
+                    ghost: overlayRef.current?.caretGhostText() ?? "",
+                    atLineEnd: isAtLineEnd(draft, selectionStart),
+                    collapsed: selectionStart === selectionEnd,
+                    rtl,
+                  },
+                );
 
                 switch (action) {
                   case "ignore":
+                  case "consume":
+                    // R7 (#80): a matching keystroke is left to type
+                    // natively — the resulting onChange above shrinks the
+                    // ghost (or logs the accept, if that exhausts it).
                     return;
                   case "accept":
                     e.preventDefault();
@@ -580,8 +770,9 @@ function LyricsTab(
                     overlayRef.current?.dismissSuggestion();
                     return;
                   case "clear":
-                    // Cursor movement / a non-editing chord: take the stale
-                    // suggestion down without logging a dismissal.
+                    // Cursor movement / a non-editing chord / undo-redo:
+                    // take the stale suggestion down without logging a
+                    // dismissal.
                     overlayRef.current?.clearSuggestion();
                     return;
                 }

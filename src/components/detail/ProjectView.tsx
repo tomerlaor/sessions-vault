@@ -579,6 +579,7 @@ export default function ProjectView({
                   project={p}
                   onUpdate={handleUpdate}
                   onSaveStateChange={setLyricsSaveState}
+                  onOpenSettings={onOpenSettings}
                 />
               )}
             </section>

@@ -32,6 +32,7 @@ import {
   candidateAnnouncement,
   candidateIndicatorLabel,
   chorusMirrorLine,
+  consumeGhostPrefix,
   currentCandidateHint,
   cycleCandidateSet,
   cycleShortcutLabel,
@@ -39,6 +40,7 @@ import {
   detectHebrewContext,
   determineSuggestionMode,
   EMPTY_CANDIDATE_SET,
+  ghostBackdropParts,
   isHebrew,
   type CandidateSetState,
   lyricsInlinePromptId,
@@ -123,6 +125,22 @@ export interface LyricsAiOverlayHandle {
   // preventDefault/swallow the key when there's nothing to cycle.
   cycleNextCandidate: () => boolean;
   cyclePrevCandidate: () => boolean;
+  // R7 (#80): the exact text a caret-anchored ghost would insert from here
+  // — "" when there's no caret ghost (a range selection, or a popup-only
+  // mode like next_word). Already join-correct (smartJoinCompletion / the
+  // next_line leading "\n") and already shrunk by whatever prefix the
+  // writer has typed so far — always exactly what Tab/→ would insert.
+  // LyricsTab's onKeyDown reads this to classify a plain keystroke as
+  // consume vs. dismiss without duplicating the join/shrink logic.
+  caretGhostText: () => string;
+  // R7 (#80): called from the edit itself (onChange/compositionend) with
+  // the text that was just inserted at the (former) caret — shrinks the
+  // ghost silently on a match, logs "accepted" if that exhausts it, or
+  // dismisses on a mismatch. A no-op when there's no caret ghost. Kept
+  // separate from onKeyDown so IME commits and a matching paste go through
+  // the same rule as a single keystroke (the keydown alone can't tell what
+  // either will actually insert).
+  consumeOrDismiss: (inserted: string) => void;
 }
 
 interface PopupItem {
@@ -143,8 +161,22 @@ interface Props {
   selectionStart: number;
   selectionEnd: number;
   scrollTop: number;
+  scrollLeft: number;
+  // R7 (#80): the textarea's computed style, mirrored by LyricsTab on
+  // layout/scroll/resize/zoom — the backdrop's typography and box metrics
+  // are synced from this rather than hardcoded, so they can't drift.
+  mirrorStyle: React.CSSProperties;
+  // Whether mirrorStyle reflects a real measurement yet (false only for the
+  // first frame or two after mount, before the textarea has been
+  // measured). Gates the loading mark's fallback (§4.2).
+  mirrorReady: boolean;
   project: Project;
   onInsert: (text: string, mode: LyricSuggestionMode) => void;
+  // R7 (#80): moves the AI error out of a banner painted over the lyrics
+  // and into the Lyrics toolbar's status area — this reports the message
+  // (or null when there's nothing to show) up to LyricsTab, which owns
+  // that area.
+  onErrorChange?: (message: string | null) => void;
 }
 
 // Mirrors useProjectShortcuts.ts's Mac detection exactly, so the cycle
@@ -172,7 +204,13 @@ const VISUALLY_HIDDEN_STYLE: React.CSSProperties = {
   whiteSpace: "nowrap",
 };
 
-const BACKDROP_STYLE: React.CSSProperties = {
+// R7 (#80): structural fallback only, used for the first frame or two
+// before `mirrorStyle` (the textarea's real computed style, synced by
+// LyricsTab) is measured. Every typography/box property here is
+// overridden by mirrorStyle once it's ready — this must never be the
+// steady-state source of truth, or it drifts under zoom/font changes
+// exactly like the bug this PR fixes.
+const BACKDROP_FALLBACK_STYLE: React.CSSProperties = {
   fontFamily: "var(--font-sans)",
   fontSize: "12.5px",
   lineHeight: "1.55",
@@ -193,7 +231,18 @@ const REJECTION_TAGS: LyricRejectionTag[] = [
 
 const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
   (
-    { draft, selectionStart, selectionEnd, scrollTop, project, onInsert },
+    {
+      draft,
+      selectionStart,
+      selectionEnd,
+      scrollTop,
+      scrollLeft,
+      mirrorStyle,
+      mirrorReady,
+      project,
+      onInsert,
+      onErrorChange,
+    },
     ref,
   ) => {
     const [aiConfig, setAiConfig] = useState<AIConfig | null>(null);
@@ -227,6 +276,15 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     const [currentMode, setCurrentMode] = useState<LyricSuggestionMode | null>(
       null,
     );
+    // R7 (#80): the draft prefix (up to the caret) at the moment the
+    // current ghost arrived or was cycled to — frozen so the smartJoin /
+    // leading-"\n" decision is made once, not re-derived (and potentially
+    // flipped) as the caret advances while the writer types a matching
+    // prefix. consumedChars is how many characters of that joined ghost
+    // have since been typed — caretGhostText below is always
+    // joined-ghost.slice(consumedChars).
+    const [joinPrefix, setJoinPrefix] = useState("");
+    const [consumedChars, setConsumedChars] = useState(0);
     const [status, setStatus] = useState<
       "idle" | "loading" | "streaming" | "ready" | "error"
     >("idle");
@@ -286,6 +344,16 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         outcomeSession.expire();
       };
     }, [project.id, outcomeSession]);
+
+    // R7 (#80): the AI error used to paint a banner over the first line of
+    // lyrics. It now reports up to LyricsTab, which renders it in the
+    // Lyrics toolbar's status area (same place as "Couldn't save") with a
+    // Settings link — never over the text.
+    useEffect(() => {
+      onErrorChange?.(
+        status === "error" ? (errorMsg ?? "AI request failed") : null,
+      );
+    }, [status, errorMsg, onErrorChange]);
 
     // The AI config includes the API key, which is read from the OS keychain
     // (and may prompt for the password), so only load it once consent (if
@@ -749,6 +817,8 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                     // sanitizeLyricsOutput() result, this only smooths the
                     // preview (#79).
                     setGhostText(sanitizePartialLyricsOutput(accumulated));
+                    setJoinPrefix(textBeforeCursor);
+                    setConsumedChars(0);
                     setStatus("streaming");
                   },
                 });
@@ -799,6 +869,8 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               setCandidateSet(singleCandidateSet(suggestion));
               setGhostText(suggestion);
               setCurrentSuggestion(suggestion);
+              setJoinPrefix(textBeforeCursor);
+              setConsumedChars(0);
               setStatus("ready");
               lastSignatureRef.current = signature;
             } else {
@@ -929,6 +1001,8 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               setCandidateSet(nextSet);
               setGhostText(nextSet.candidates[0]);
               setCurrentSuggestion(nextSet.candidates[0]);
+              setJoinPrefix(textBeforeCursor);
+              setConsumedChars(0);
               setStatus("ready");
               lastSignatureRef.current = signature;
               return;
@@ -1014,25 +1088,22 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       [aiConfig],
     );
 
-    const handleAccept = useCallback(
+    // The bookkeeping half of an accept (outcome + style-event logging,
+    // clearing state, triggering a profile regen) — split out from the
+    // actual insertion so a full-prefix-consume via typing (R7, #80) can
+    // run the SAME bookkeeping without re-inserting text the writer
+    // already typed natively.
+    const recordAccept = useCallback(
       async (
         text: string,
         mode: LyricSuggestionMode,
         spanId: string | null,
         candidateIndex: number,
       ) => {
-        // Completion suggestions are raw model text and may need a space
-        // added (or not) where they meet what the writer already typed —
-        // see src/lib/lyrics-join.ts. next_word suggestions are already
-        // normalized via normalizeNextWord before they ever reach here.
-        const toInsert =
-          mode === "completion"
-            ? smartJoinCompletion(draft.slice(0, selectionStart), text)
-            : text;
-        onInsert(toInsert, mode);
         setGhostText("");
         setCurrentSuggestion(null);
         setCandidateSet(EMPTY_CANDIDATE_SET);
+        setConsumedChars(0);
         setStatus("idle");
         setPopupItems([]);
 
@@ -1060,14 +1131,39 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         await triggerProfileRegenIfNeeded(null);
         await triggerProfileRegenIfNeeded(project.id);
       },
-      [
-        draft,
-        selectionStart,
-        onInsert,
-        project.id,
-        outcomeSession,
-        triggerProfileRegenIfNeeded,
-      ],
+      [project.id, outcomeSession, triggerProfileRegenIfNeeded],
+    );
+
+    const handleAccept = useCallback(
+      (
+        text: string,
+        mode: LyricSuggestionMode,
+        spanId: string | null,
+        candidateIndex: number,
+        // R7 (#80): Tab / →-at-end-of-line pass the exact, already-joined
+        // (and already-shrunk-by-any-consumed-prefix) caret ghost text, so
+        // accept is one native insertAtSelection() call rather than
+        // commitDraft()'s full value replace (which wiped undo). Omitted
+        // for popup-list clicks (next_word/popup mode/alternative), which
+        // have no caret ghost to freeze — those still join live, same as
+        // before.
+        precomputedInsert?: string,
+      ) => {
+        // Completion suggestions are raw model text and may need a space
+        // added (or not) where they meet what the writer already typed —
+        // see src/lib/lyrics-join.ts. next_word suggestions are already
+        // normalized via normalizeNextWord before they ever reach here.
+        const toInsert =
+          precomputedInsert ??
+          (mode === "completion"
+            ? smartJoinCompletion(draft.slice(0, selectionStart), text)
+            : mode === "next_line"
+              ? `\n${text}`
+              : text);
+        onInsert(toInsert, mode);
+        void recordAccept(text, mode, spanId, candidateIndex);
+      },
+      [draft, selectionStart, onInsert, recordAccept],
     );
 
     const handleReject = useCallback(
@@ -1141,17 +1237,39 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         setCandidateSet(next);
         setGhostText(next.candidates[next.index]);
         setCurrentSuggestion(next.candidates[next.index]);
+        setJoinPrefix(draft.slice(0, selectionStart));
+        setConsumedChars(0);
         return true;
       },
-      [cfg.mode, candidateSet],
+      [cfg.mode, candidateSet, draft, selectionStart],
     );
 
-    // Mirrors handleAccept's completion-mode join exactly, so what's shown
-    // as ghost text here is always what Tab/accept would actually insert.
-    const displayGhostText =
-      currentMode === "completion"
-        ? smartJoinCompletion(draft.slice(0, selectionStart), ghostText)
-        : ghostText;
+    // R7 (#80): the FULL joined ghost (completion's smartJoinCompletion /
+    // next_line's leading "\n"), un-shrunk by any consumed prefix — this is
+    // what the live region announces, and must NOT change as the writer
+    // types a matching prefix (that would re-announce on every keystroke).
+    // "" whenever there's no caret-anchored ghost to show: a range
+    // selection (§4.1 — the selection highlight would fight it) or a
+    // popup-only mode (next_word; alternative/popup items join live at
+    // click time in handleAccept instead).
+    const fullGhostText =
+      selectionStart !== selectionEnd ||
+      !ghostText ||
+      currentMode === "next_word"
+        ? ""
+        : currentMode === "completion"
+          ? smartJoinCompletion(joinPrefix, ghostText)
+          : currentMode === "next_line"
+            ? `\n${ghostText}`
+            : ghostText;
+
+    // What's actually painted at the caret AND exactly what Tab / the
+    // end-of-line arrow / a full prefix-consume would insert right now —
+    // fullGhostText with however much the writer has already typed
+    // stripped off the front.
+    const remainingGhostText = fullGhostText.slice(
+      Math.min(consumedChars, fullGhostText.length),
+    );
 
     const showCandidateMeta =
       cfg.mode === "inline" &&
@@ -1159,6 +1277,12 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       !!ghostText &&
       (candidateSet.candidates.length > 1 ||
         currentCandidateHint(candidateSet) !== null);
+
+    // R7 (#80): the live region must announce every ghost, including a
+    // single passing candidate with no fit hint (previously gated behind
+    // showCandidateMeta, so that case was never announced at all).
+    const hasAnnouncableGhost =
+      cfg.mode === "inline" && currentMode !== "next_word" && !!ghostText;
 
     // R5 review nit (a11y): the aria-live region must mount EMPTY and have
     // its real text set in a follow-up effect — a screen reader can miss
@@ -1171,7 +1295,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     const liveRegionMountedRef = useRef(false);
     const [liveAnnouncement, setLiveAnnouncement] = useState("");
     useEffect(() => {
-      if (!showCandidateMeta) {
+      // R7 (#80): mounted/announced for every ghost — including a single
+      // candidate with no fit hint, which showCandidateMeta's badge-gate
+      // used to skip announcing entirely (R5 review nit / R8).
+      if (!hasAnnouncableGhost) {
         liveRegionMountedRef.current = false;
         setLiveAnnouncement("");
         return;
@@ -1179,7 +1306,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       const sentence = candidateAnnouncement({
         index: candidateSet.index,
         total: candidateSet.candidates.length,
-        text: displayGhostText,
+        text: fullGhostText,
         fitHint: currentCandidateHint(candidateSet),
         isMac: IS_MAC,
         includeShortcut: candidateSet.announceShortcut,
@@ -1191,7 +1318,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         return () => clearTimeout(id);
       }
       setLiveAnnouncement(sentence);
-    }, [showCandidateMeta, candidateSet, displayGhostText]);
+    }, [hasAnnouncableGhost, candidateSet, fullGhostText]);
 
     useImperativeHandle(
       ref,
@@ -1199,6 +1326,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         hasSuggestion: () =>
           (cfg.mode === "inline" || currentMode === "next_word") &&
           !!currentSuggestion,
+        caretGhostText: () => remainingGhostText,
         acceptSuggestion: () => {
           if (currentSuggestion && currentMode)
             handleAccept(
@@ -1206,7 +1334,34 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
               currentMode,
               outcomeSession.activeSpanId,
               candidateSet.index,
+              remainingGhostText || undefined,
             );
+        },
+        consumeOrDismiss: (inserted: string) => {
+          if (!currentSuggestion || !currentMode || !remainingGhostText) {
+            return;
+          }
+          const result = consumeGhostPrefix(remainingGhostText, inserted);
+          if (result.outcome === "dismiss") {
+            handleReject(
+              currentSuggestion,
+              currentMode,
+              outcomeSession.activeSpanId,
+              candidateSet.index,
+            );
+          } else if (result.outcome === "accept") {
+            // The matching character(s) were already typed natively by the
+            // edit that triggered this call — record the acceptance, don't
+            // insert anything again.
+            void recordAccept(
+              currentSuggestion,
+              currentMode,
+              outcomeSession.activeSpanId,
+              candidateSet.index,
+            );
+          } else {
+            setConsumedChars((c) => c + inserted.length);
+          }
         },
         dismissSuggestion: () => {
           if (currentSuggestion && currentMode) {
@@ -1225,6 +1380,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             setGhostText("");
             setCurrentSuggestion(null);
             setCandidateSet(EMPTY_CANDIDATE_SET);
+            setConsumedChars(0);
             setStatus("idle");
           }
         },
@@ -1233,6 +1389,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           setGhostText("");
           setCurrentSuggestion(null);
           setCandidateSet(EMPTY_CANDIDATE_SET);
+          setConsumedChars(0);
           setStatus("idle");
         },
         cycleNextCandidate: () => cycleCandidate(1),
@@ -1242,8 +1399,10 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
         cfg.mode,
         currentSuggestion,
         currentMode,
+        remainingGhostText,
         handleAccept,
         handleReject,
+        recordAccept,
         cycleCandidate,
         candidateSet.index,
         outcomeSession,
@@ -1319,6 +1478,23 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
     const canCycleCandidates = candidateLabel !== null;
     const fitHint = currentCandidateHint(candidateSet);
 
+    // R7 (#80) §4.1/§4.3: a range selection never gets a caret ghost (the
+    // textarea's own selection highlight would fight it) — paint the plain
+    // draft instead. Collapsed-caret backdrop parts anchor the ghost (and
+    // the loading mark) at the caret via ordinary text flow/wrapping,
+    // mid-line or on a wrapped visual line, with no pixel measurement.
+    const collapsedCaret = selectionStart === selectionEnd;
+    const backdropParts = collapsedCaret
+      ? ghostBackdropParts(draft, selectionStart, remainingGhostText)
+      : null;
+    const showLoadingMark =
+      collapsedCaret && status === "loading" && !ghostText;
+    // §4.2: measurement (mirrorStyle) isn't ready on the first frame or
+    // two — fall back to a quiet corner chip rather than paint the
+    // zero-width caret marker against stale/default metrics.
+    const showLoadingCornerFallback = showLoadingMark && !mirrorReady;
+    const showLoadingCaretMark = showLoadingMark && mirrorReady;
+
     return (
       <>
         {cfg.mode === "inline" && (
@@ -1333,21 +1509,73 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
           >
             <div
               style={{
-                ...BACKDROP_STYLE,
-                transform: `translateY(-${scrollTop}px)`,
+                ...BACKDROP_FALLBACK_STYLE,
+                ...mirrorStyle,
+                transform: `translate(${-scrollLeft}px, ${-scrollTop}px)`,
                 color: "transparent",
               }}
             >
-              {draft}
-              {status === "loading" && !ghostText && (
-                <span style={{ color: "var(--accent)", opacity: 0.4 }}>…</span>
-              )}
-              {ghostText && (
-                <span style={{ color: "var(--accent)", opacity: 0.4 }}>
-                  {displayGhostText}
-                </span>
+              {backdropParts ? (
+                <>
+                  {backdropParts.before}
+                  {showLoadingCaretMark && (
+                    // Zero-width inline anchor: the outer span sits in the
+                    // text flow right at the caret (so it tracks wrapping
+                    // exactly like the ghost run does) but contributes no
+                    // width, so the absolutely-positioned ellipsis inside
+                    // paints over the caret without shifting `after` or
+                    // occupying a character slot in the draft.
+                    <span
+                      style={{
+                        position: "relative",
+                        display: "inline-block",
+                        width: 0,
+                        overflow: "visible",
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="lyrics-ghost-loading"
+                        style={{
+                          position: "absolute",
+                          left: 0,
+                          top: 0,
+                          whiteSpace: "nowrap",
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        …
+                      </span>
+                    </span>
+                  )}
+                  {backdropParts.ghost && (
+                    <span style={{ color: "var(--ghost-text)" }}>
+                      {backdropParts.ghost}
+                    </span>
+                  )}
+                  {backdropParts.after}
+                </>
+              ) : (
+                draft
               )}
             </div>
+          </div>
+        )}
+
+        {cfg.mode === "inline" && showLoadingCornerFallback && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              insetInlineEnd: 10,
+              top: 8,
+              fontSize: 11,
+              color: "var(--text-3)",
+              pointerEvents: "none",
+              zIndex: 5,
+            }}
+          >
+            Suggesting…
           </div>
         )}
 
@@ -1383,14 +1611,21 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 </span>
               )}
             </span>
-            <span
-              aria-live="polite"
-              aria-atomic="true"
-              style={VISUALLY_HIDDEN_STYLE}
-            >
-              {liveAnnouncement}
-            </span>
           </div>
+        )}
+
+        {cfg.mode === "inline" && (
+          // R7 (#80): persistent and initially empty for the life of the
+          // overlay in inline mode — NOT gated by showCandidateMeta, so a
+          // single passing candidate with no fit hint (no visible badge at
+          // all) still gets announced (R5 review nit / R8).
+          <span
+            aria-live="polite"
+            aria-atomic="true"
+            style={VISUALLY_HIDDEN_STYLE}
+          >
+            {liveAnnouncement}
+          </span>
         )}
 
         {(cfg.mode === "popup" || currentMode === "next_word") &&
@@ -1473,27 +1708,6 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 ))}
             </div>
           )}
-
-        {status === "error" && (
-          <div
-            style={{
-              position: "absolute",
-              left: 0,
-              right: 0,
-              top: 0,
-              padding: "5px 10px",
-              fontSize: 11,
-              color: "#ff7a7a",
-              background: "rgba(255,60,60,0.08)",
-              borderBottom: "1px solid rgba(255,60,60,0.2)",
-              pointerEvents: "none",
-              zIndex: 5,
-            }}
-          >
-            ⚠ AI error: {errorMsg ?? "request failed"} — check Settings → AI
-            Assistant
-          </div>
-        )}
 
         {tagChipVisible && (
           <div
