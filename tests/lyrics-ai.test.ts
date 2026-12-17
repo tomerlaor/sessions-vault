@@ -6,6 +6,7 @@ import {
   buildLyricsPopupPrompt,
   candidateAnnouncement,
   candidateIndicatorLabel,
+  caretAnchorAction,
   computeCandidateTarget,
   computeLineFitHint,
   consumeGhostPrefix,
@@ -2524,6 +2525,19 @@ describe("keydownAction", () => {
     );
   });
 
+  // R7 (#80) review SF5: Shift+Tab is reverse focus traversal, not accept
+  // — it must not preventDefault either, so returning "ignore" (not
+  // "accept") here is what lets native reverse tabbing run.
+  it("ignores Shift+Tab even with a suggestion showing — it does not accept", () => {
+    const shiftTab = { ...baseKey, key: "Tab", shiftKey: true };
+    expect(keydownAction(shiftTab, { ...baseCtx, hasSuggestion: true })).toBe(
+      "ignore",
+    );
+    expect(keydownAction(shiftTab, { ...baseCtx, hasSuggestion: false })).toBe(
+      "ignore",
+    );
+  });
+
   it("cycles (and swallows the key) when a real cycle happened (2+ candidates)", () => {
     expect(keydownAction(bracketRight, { ...baseCtx, cycled: true })).toBe(
       "cycle",
@@ -2696,6 +2710,18 @@ describe("isAtLineEnd", () => {
   it("is false mid-line", () => {
     expect(isAtLineEnd("line one\nline two", 4)).toBe(false);
   });
+
+  // R7 (#80) review nit 9: a CRLF-saved lyric must treat the position
+  // right before the "\r" of a "\r\n" pair as end-of-line too, not just
+  // right before a bare "\n" — previously draft[selectionStart] === "\r"
+  // fell through to false here.
+  it("is true right before a CRLF pair", () => {
+    expect(isAtLineEnd("line one\r\nline two", 8)).toBe(true);
+  });
+
+  it("is false mid-line with a CRLF pair later in the draft", () => {
+    expect(isAtLineEnd("ab\r\ncd", 1)).toBe(false);
+  });
 });
 
 describe("ghostBackdropParts", () => {
@@ -2764,6 +2790,69 @@ describe("consumeGhostPrefix", () => {
 
   it("dismisses on empty input", () => {
     expect(consumeGhostPrefix("away", "")).toEqual({ outcome: "dismiss" });
+  });
+
+  // R7 (#80) review nit 10: a precomposed vs. decomposed form of the same
+  // character (e.g. a Hebrew niqqud sequence an IME can commit either way)
+  // must still match instead of spuriously dismissing. Built from explicit
+  // code points (not a literal accented character in the source) so the
+  // two forms stay genuinely different regardless of file normalization.
+  it("matches across NFC-equivalent forms instead of dismissing", () => {
+    const precomposedE = "\u00e9"; // single precomposed code point
+    const decomposedE = "e\u0301"; // "e" + combining acute accent
+    expect(consumeGhostPrefix(`${precomposedE}clair`, decomposedE)).toEqual({
+      outcome: "consume",
+      remaining: "clair",
+    });
+    expect(consumeGhostPrefix(decomposedE, precomposedE)).toEqual({
+      outcome: "accept",
+    });
+  });
+});
+
+describe("caretAnchorAction", () => {
+  const base = { anchorStart: 10, newStart: 10, newEnd: 10, suppressed: false };
+
+  it("keeps the ghost when the collapsed caret hasn't moved", () => {
+    expect(caretAnchorAction(base)).toBe("keep");
+  });
+
+  // R7 (#80) review M3: the bug this fixes — a mouse click (or anything
+  // else that moves the collapsed caret without going through a
+  // prefix-consume edit or the accept itself) must clear, not keep, so
+  // Tab can't later insert the stale suggestion at the wrong place.
+  it("clears when the collapsed caret moved to a different offset", () => {
+    expect(caretAnchorAction({ ...base, newStart: 0, newEnd: 0 })).toBe(
+      "clear",
+    );
+  });
+
+  it("clears when the selection becomes a range, even at the anchor", () => {
+    expect(caretAnchorAction({ ...base, newStart: 10, newEnd: 15 })).toBe(
+      "clear",
+    );
+  });
+
+  // Suppressed for the duration of a prefix-consume edit or the accept
+  // itself — their own selection changes must not be mistaken for the
+  // writer moving the caret away.
+  it("keeps regardless of movement while suppressed", () => {
+    expect(
+      caretAnchorAction({
+        ...base,
+        newStart: 11,
+        newEnd: 11,
+        suppressed: true,
+      }),
+    ).toBe("keep");
+    expect(
+      caretAnchorAction({
+        ...base,
+        newStart: 10,
+        newEnd: 20,
+        suppressed: true,
+      }),
+    ).toBe("keep");
   });
 });
 
