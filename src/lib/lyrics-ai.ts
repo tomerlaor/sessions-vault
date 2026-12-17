@@ -1603,7 +1603,12 @@ export function currentCandidateHint(
 // \n / EOF — used both for the →/← accept shortcut and for deciding where
 // a next_line ghost's leading break actually lands.
 export function isAtLineEnd(draft: string, selectionStart: number): boolean {
-  return selectionStart >= draft.length || draft[selectionStart] === "\n";
+  if (selectionStart >= draft.length) return true;
+  if (draft[selectionStart] === "\n") return true;
+  // R7 (#80) review nit 9: a CRLF-saved lyric has "\r\n" between lines —
+  // the position right before the "\r" is still end-of-line, the same as
+  // right before a bare "\n".
+  return draft[selectionStart] === "\r" && draft[selectionStart + 1] === "\n";
 }
 
 // R7 (#80): the backdrop paints three pre-wrap runs instead of {draft}
@@ -1644,11 +1649,47 @@ export function consumeGhostPrefix(
   ghost: string,
   inserted: string,
 ): ConsumeGhostPrefixResult {
-  if (!inserted || !ghost.startsWith(inserted)) return { outcome: "dismiss" };
-  const remaining = ghost.slice(inserted.length);
+  if (!inserted) return { outcome: "dismiss" };
+  // R7 (#80) review nit 10: compare NFC-normalized so a precomposed vs.
+  // decomposed form of the same character (e.g. a niqqud sequence an IME
+  // or keyboard layout can commit either way) still matches instead of
+  // spuriously dismissing. `remaining` is sliced from the normalized
+  // ghost, not the original — slicing the original by a length measured
+  // in the normalized string would misalign whenever normalization
+  // changes length (composing/decomposing can add or drop code units),
+  // leaving a stray combining character behind on a full consume.
+  const normalizedGhost = ghost.normalize("NFC");
+  const normalizedInserted = inserted.normalize("NFC");
+  if (!normalizedGhost.startsWith(normalizedInserted)) {
+    return { outcome: "dismiss" };
+  }
+  const remaining = normalizedGhost.slice(normalizedInserted.length);
   return remaining.length > 0
     ? { outcome: "consume", remaining }
     : { outcome: "accept" };
+}
+
+// R7 (#80) review M3: whether a newly observed textarea selection should
+// take the ghost down — called from both the textarea's onSelect and the
+// more robust document "selectionchange" listener LyricsTab also listens
+// on (filtered to the textarea), since a mouse click, a programmatic
+// selection, or an IME commit in some browsers doesn't reliably fire a
+// native "select" event. `anchorStart` is the caret offset the ghost is
+// anchored to, or was last consumed to (LyricsTab tracks this outside
+// React state so it's never stale); `suppressed` is true for the duration
+// of a prefix-consume edit or the accept itself, whose own selection
+// changes must not be mistaken for the writer moving the caret away.
+export type CaretAnchorAction = "keep" | "clear";
+
+export function caretAnchorAction(opts: {
+  anchorStart: number;
+  newStart: number;
+  newEnd: number;
+  suppressed: boolean;
+}): CaretAnchorAction {
+  if (opts.suppressed) return "keep";
+  if (opts.newStart !== opts.newEnd) return "clear";
+  return opts.newStart === opts.anchorStart ? "keep" : "clear";
 }
 
 // Whether a keydown event is just a modifier being pressed on its own (e.g.
@@ -1809,7 +1850,14 @@ export function keydownAction(
     return "ignore";
   }
   if (isModifierOnlyKey(e.key)) return "ignore";
-  if (e.key === "Tab") return ctx.hasSuggestion ? "accept" : "ignore";
+  // R7 (#80) review SF5: Shift+Tab is "move focus backwards", not accept —
+  // only a bare Tab (no modifiers) accepts. Falling through to "ignore"
+  // (rather than "clear") leaves the ghost alive and does not
+  // preventDefault, so native reverse focus traversal still runs.
+  if (e.key === "Tab") {
+    if (e.shiftKey) return "ignore";
+    return ctx.hasSuggestion ? "accept" : "ignore";
+  }
   if (lyricsCycleDirection(e) !== 0) return ctx.cycled ? "cycle" : "ignore";
   if (isEndOfLineAcceptArrow(e, ctx)) return "accept";
   if (NAVIGATION_KEYS.has(e.key)) return "clear";
