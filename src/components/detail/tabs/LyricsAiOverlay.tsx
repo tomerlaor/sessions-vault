@@ -1,6 +1,7 @@
 import {
   useState,
   useEffect,
+  useLayoutEffect,
   useRef,
   useCallback,
   useImperativeHandle,
@@ -171,12 +172,24 @@ interface Props {
   // measured). Gates the loading mark's fallback (§4.2).
   mirrorReady: boolean;
   project: Project;
-  onInsert: (text: string, mode: LyricSuggestionMode) => void;
+  // R7 (#80) review SF6: returns whether the text actually landed in the
+  // textarea — handleAccept below only records an "accepted" outcome when
+  // this is true, so a failed/no-op insert is never logged as an accept.
+  onInsert: (text: string, mode: LyricSuggestionMode) => boolean;
   // R7 (#80): moves the AI error out of a banner painted over the lyrics
   // and into the Lyrics toolbar's status area — this reports the message
   // (or null when there's nothing to show) up to LyricsTab, which owns
   // that area.
   onErrorChange?: (message: string | null) => void;
+  // R7 (#80) review M1: reports whether the backdrop below is about to
+  // paint the FULL visible lyric text (not only the ghost) — true only
+  // while this component reaches the inline backdrop render below (AI
+  // enabled, inline mode, no opt-out, no pending consent, a configured
+  // provider). LyricsTab only makes the textarea's own text transparent
+  // while this is true, so the AI-off / no-provider / consent-modal states
+  // (which render no backdrop at all) keep the textarea as the one and
+  // only visible text layer.
+  onBackdropVisibleChange?: (visible: boolean) => void;
 }
 
 // Mirrors useProjectShortcuts.ts's Mac detection exactly, so the cycle
@@ -242,6 +255,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       project,
       onInsert,
       onErrorChange,
+      onBackdropVisibleChange,
     },
     ref,
   ) => {
@@ -1160,8 +1174,11 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
             : mode === "next_line"
               ? `\n${text}`
               : text);
-        onInsert(toInsert, mode);
-        void recordAccept(text, mode, spanId, candidateIndex);
+        // R7 (#80) review SF6: never log an acceptance that didn't
+        // actually insert anything.
+        if (onInsert(toInsert, mode)) {
+          void recordAccept(text, mode, spanId, candidateIndex);
+        }
       },
       [draft, selectionStart, onInsert, recordAccept],
     );
@@ -1306,7 +1323,12 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       const sentence = candidateAnnouncement({
         index: candidateSet.index,
         total: candidateSet.candidates.length,
-        text: fullGhostText,
+        // R7 (#80) review nit 3: fullGhostText keeps the join space for a
+        // leading-space suggestion (so it concatenates correctly with the
+        // text before the caret) — trim it for speech only, so the live
+        // region doesn't read "Suggestion:  in the rearview light" with a
+        // double space. The insert text (remainingGhostText) is untouched.
+        text: fullGhostText.trim(),
         fitHint: currentCandidateHint(candidateSet),
         isMac: IS_MAC,
         includeShortcut: candidateSet.announceShortcut,
@@ -1409,6 +1431,21 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       ],
     );
 
+    // R7 (#80) review M1: see the Props comment on onBackdropVisibleChange —
+    // true exactly when the inline backdrop render below is reached.
+    // useLayoutEffect (not useEffect) so the textarea's own text goes
+    // transparent in the same paint as the backdrop that replaces it,
+    // rather than flashing visible-then-transparent on mount.
+    const backdropVisible =
+      cfg.enabled &&
+      cfg.mode === "inline" &&
+      !project.aiOptOut &&
+      !consentProvider &&
+      !!aiConfig;
+    useLayoutEffect(() => {
+      onBackdropVisibleChange?.(backdropVisible);
+    }, [backdropVisible, onBackdropVisibleChange]);
+
     if (!cfg.enabled) return null;
 
     if (project.aiOptOut) {
@@ -1499,6 +1536,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       <>
         {cfg.mode === "inline" && (
           <div
+            aria-hidden="true"
             style={{
               position: "absolute",
               inset: 0,
@@ -1512,7 +1550,14 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 ...BACKDROP_FALLBACK_STYLE,
                 ...mirrorStyle,
                 transform: `translate(${-scrollLeft}px, ${-scrollTop}px)`,
-                color: "transparent",
+                // R7 (#80) review M1: this backdrop is now the VISIBLE text
+                // layer for the lyrics draft — the textarea's own text is
+                // made transparent (LyricsTab, gated on
+                // onBackdropVisibleChange) whenever this renders, so
+                // before/after must paint in the normal lyric colour, not
+                // transparent, or the following text would be invisible
+                // instead of merely not pushed aside.
+                color: "var(--text-0)",
               }}
             >
               {backdropParts ? (
@@ -1524,21 +1569,28 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                     // exactly like the ghost run does) but contributes no
                     // width, so the absolutely-positioned ellipsis inside
                     // paints over the caret without shifting `after` or
-                    // occupying a character slot in the draft.
+                    // occupying a character slot in the draft. The U+200B
+                    // child gives the outer span an actual line box on the
+                    // caret's line (an empty inline-block sits on the
+                    // baseline with no height at all, which is what put the
+                    // mark on the line below) — lineHeight: "inherit" keeps
+                    // that box exactly one text line tall.
                     <span
                       style={{
                         position: "relative",
                         display: "inline-block",
                         width: 0,
+                        lineHeight: "inherit",
                         overflow: "visible",
                       }}
                     >
+                      {"\u200b"}
                       <span
                         aria-hidden="true"
                         className="lyrics-ghost-loading"
                         style={{
                           position: "absolute",
-                          left: 0,
+                          insetInlineStart: 0,
                           top: 0,
                           whiteSpace: "nowrap",
                           color: "var(--text-muted)",
