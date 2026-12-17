@@ -13,6 +13,12 @@
   --text-muted: #9a9aa6;
   --accent: #ff7a45;
   --accent-dim: #8a3e1f;
+  /* R7 (#80): solid ghost-text colour — >= 4.5:1 on both --bg-0 (4.75:1)
+     and --bg-1 (4.52:1). A 76% accent/bg-0 mix — one point past the UX
+     spec's literal #c25e36 (75%, 4.66:1 on --bg-0 but only 4.44:1 on
+     --bg-1, short of its own "both" floor). Deliberately NOT --accent at
+     reduced opacity: that reads at ~2.1:1 and fails WCAG AA. */
+  --ghost-text: #c45f37;
   --green: #5cd18b;
   --yellow: #ffcc66;
   --red: #ff5a5a;
@@ -787,6 +793,37 @@ textarea.ai-field {
 .lyrics-content p {
   margin: 0 0 2px;
   color: var(--text-0);
+}
+/* R7 (#80) review nit 1: the caret-adjacent loading mark — a single
+   discrete fade-in, never a loop (spec §4.8), so prefers-reduced-motion
+   only has to disable it outright. */
+.lyrics-ghost-loading {
+  animation: lyrics-ghost-loading-fade-in 220ms ease-out 1 forwards;
+}
+@keyframes lyrics-ghost-loading-fade-in {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 0.6;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lyrics-ghost-loading {
+    animation: none;
+    opacity: 0.6;
+  }
+}
+/* R7 (#80) review M1: the lyrics textarea's own text is transparent while
+   the ghost backdrop is the visible layer (LyricsTab, gated on
+   onBackdropVisibleChange) — without this, a native range selection would
+   paint an opaque highlight over invisible glyphs with nothing readable
+   inside it. Force the selected glyphs back to the normal lyric colour and
+   use a translucent highlight so the backdrop's identical text underneath
+   isn't just blotted out. */
+.lyrics-caret-textarea::selection {
+  color: var(--text-0);
+  background: rgba(255, 122, 69, 0.35);
 }
 .attach-grid {
   display: grid;
