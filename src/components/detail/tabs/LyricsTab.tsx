@@ -219,6 +219,15 @@ function LyricsTab(
   // browsers) but onSelect keeps this in sync even if selectionchange is
   // ever unavailable.
   const lastCaretRef = useRef({ start: 0, end: 0 });
+  // The textarea value at the last observed selection, so caret moves that
+  // came with an edit (prefix consume, paste, IME, delete) are told apart
+  // from a mouse click / arrow move on an unchanged value.
+  const lastObservedValueRef = useRef<string | null>(null);
+  // True between compositionstart and compositionend — state (not only the
+  // ref) so the textarea's own glyphs can be shown again while an IME
+  // composition is in progress (the backdrop doesn't include the
+  // in-progress composition text).
+  const [composing, setComposing] = useState(false);
   const [scrollTop, setScrollTop] = useState(0);
   const [scrollLeft, setScrollLeft] = useState(0);
   // R7 (#80): the textarea's computed style, mirrored for the ghost
@@ -439,6 +448,7 @@ function LyricsTab(
       suppressSelectionHandlingRef.current = false;
     }
     lastCaretRef.current = { start: ta.selectionStart, end: ta.selectionEnd };
+    lastObservedValueRef.current = ta.value;
     setSelectionStart(ta.selectionStart);
     setSelectionEnd(ta.selectionEnd);
     return inserted;
@@ -449,11 +459,19 @@ function LyricsTab(
   // document "selectionchange" listener below, so a mouse click is judged
   // the same way regardless of which event reports it first.
   const handleCaretObserved = useCallback((start: number, end: number) => {
+    const ta = textareaRef.current;
+    const value = ta ? ta.value : null;
+    const valueChanged =
+      lastObservedValueRef.current !== null &&
+      value !== null &&
+      value !== lastObservedValueRef.current;
+    lastObservedValueRef.current = value;
     const action = caretAnchorAction({
       anchorStart: lastCaretRef.current.start,
       newStart: start,
       newEnd: end,
       suppressed: suppressSelectionHandlingRef.current,
+      valueChanged,
     });
     lastCaretRef.current = { start, end };
     if (action === "clear") {
@@ -683,6 +701,7 @@ function LyricsTab(
               onInsert={handleOverlayInsert}
               onErrorChange={setAiErrorMsg}
               onBackdropVisibleChange={setBackdropVisible}
+              composing={composing}
             />
             <textarea
               ref={textareaRef}
@@ -706,7 +725,8 @@ function LyricsTab(
                 // whenever there's no backdrop to show it (AI off, no
                 // provider, pending cloud consent) — see the Props comment
                 // on LyricsAiOverlay's onBackdropVisibleChange.
-                color: backdropVisible ? "transparent" : undefined,
+                color:
+                  backdropVisible && !composing ? "transparent" : undefined,
                 caretColor: "var(--text-0)",
                 textAlign: rtl ? "right" : "left",
                 position: "relative",
@@ -760,9 +780,11 @@ function LyricsTab(
               }}
               onCompositionStart={() => {
                 isComposingRef.current = true;
+                setComposing(true);
               }}
               onCompositionEnd={(e) => {
                 isComposingRef.current = false;
+                setComposing(false);
                 overlayRef.current?.consumeOrDismiss(e.data);
               }}
               onSelect={(e) =>

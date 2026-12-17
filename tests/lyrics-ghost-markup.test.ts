@@ -44,7 +44,9 @@ describe("LyricsAiOverlay backdrop markup", () => {
     const start = overlaySource.indexOf("...mirrorStyle,");
     expect(start).toBeGreaterThanOrEqual(0);
     const block = overlaySource.slice(start, start + 700);
-    expect(block).toContain('color: "var(--text-0)"');
+    expect(block).toMatch(
+      /color: (composing \? "transparent" : )?"var\(--text-0\)"/,
+    );
     expect(block).not.toContain('color: "transparent"');
   });
 

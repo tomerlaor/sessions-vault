@@ -190,6 +190,10 @@ interface Props {
   // (which render no backdrop at all) keep the textarea as the one and
   // only visible text layer.
   onBackdropVisibleChange?: (visible: boolean) => void;
+  // True while an IME composition is in progress in the textarea. The
+  // textarea shows its own text then (so the in-progress composition is
+  // visible), and the backdrop hides its glyphs so nothing is drawn twice.
+  composing?: boolean;
 }
 
 // Mirrors useProjectShortcuts.ts's Mac detection exactly, so the cycle
@@ -256,6 +260,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
       onInsert,
       onErrorChange,
       onBackdropVisibleChange,
+      composing = false,
     },
     ref,
   ) => {
@@ -1557,7 +1562,7 @@ const LyricsAiOverlay = forwardRef<LyricsAiOverlayHandle, Props>(
                 // before/after must paint in the normal lyric colour, not
                 // transparent, or the following text would be invisible
                 // instead of merely not pushed aside.
-                color: "var(--text-0)",
+                color: composing ? "transparent" : "var(--text-0)",
               }}
             >
               {backdropParts ? (

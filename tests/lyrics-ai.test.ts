@@ -3823,3 +3823,29 @@ describe("ghost text contrast (--ghost-text token)", () => {
     expect(contrastRatio(GHOST_TEXT, BG_0)).toBeGreaterThan(2.08);
   });
 });
+
+describe("caretAnchorAction — caret moves caused by edits", () => {
+  it("keeps the ghost when the caret moved because the value changed (prefix consume / paste / IME)", () => {
+    expect(
+      caretAnchorAction({
+        anchorStart: 10,
+        newStart: 11,
+        newEnd: 11,
+        suppressed: false,
+        valueChanged: true,
+      }),
+    ).toBe("keep");
+  });
+
+  it("still clears a collapsed caret move on an unchanged value", () => {
+    expect(
+      caretAnchorAction({
+        anchorStart: 10,
+        newStart: 4,
+        newEnd: 4,
+        suppressed: false,
+        valueChanged: false,
+      }),
+    ).toBe("clear");
+  });
+});

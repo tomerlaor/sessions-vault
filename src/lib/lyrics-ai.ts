@@ -1686,8 +1686,15 @@ export function caretAnchorAction(opts: {
   newStart: number;
   newEnd: number;
   suppressed: boolean;
+  // R7 (#80) review follow-up: true when the textarea's value changed since
+  // the last observed selection. Edits (typing a prefix, paste, IME commit,
+  // delete) move the caret too, but onChange/compositionend already decide
+  // consume vs. dismiss for them — a caret move that came with an edit must
+  // never clear the ghost here, or prefix consume would be wiped.
+  valueChanged?: boolean;
 }): CaretAnchorAction {
   if (opts.suppressed) return "keep";
+  if (opts.valueChanged) return "keep";
   if (opts.newStart !== opts.newEnd) return "clear";
   return opts.newStart === opts.anchorStart ? "keep" : "clear";
 }
