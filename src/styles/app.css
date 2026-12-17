@@ -13,6 +13,12 @@
   --text-muted: #9a9aa6;
   --accent: #ff7a45;
   --accent-dim: #8a3e1f;
+  /* R7 (#80): solid ghost-text colour — >= 4.5:1 on both --bg-0 (4.75:1)
+     and --bg-1 (4.52:1). A 76% accent/bg-0 mix — one point past the UX
+     spec's literal #c25e36 (75%, 4.66:1 on --bg-0 but only 4.44:1 on
+     --bg-1, short of its own "both" floor). Deliberately NOT --accent at
+     reduced opacity: that reads at ~2.1:1 and fails WCAG AA. */
+  --ghost-text: #c45f37;
   --green: #5cd18b;
   --yellow: #ffcc66;
   --red: #ff5a5a;
@@ -787,6 +793,27 @@ textarea.ai-field {
 .lyrics-content p {
   margin: 0 0 2px;
   color: var(--text-0);
+}
+/* R7 (#80): the caret-adjacent loading mark — a single discrete fade-in,
+   never a loop, so prefers-reduced-motion only has to disable the pulse
+   below. */
+.lyrics-ghost-loading {
+  animation: lyrics-ghost-loading-pulse 1.1s ease-in-out infinite;
+}
+@keyframes lyrics-ghost-loading-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lyrics-ghost-loading {
+    animation: none;
+    opacity: 0.6;
+  }
 }
 .attach-grid {
   display: grid;
