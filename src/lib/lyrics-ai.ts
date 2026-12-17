@@ -1599,6 +1599,58 @@ export function currentCandidateHint(
   return state.fitHints[state.index] ?? null;
 }
 
+// R7 (#80): "end of line" = no characters between the caret and the next
+// \n / EOF — used both for the →/← accept shortcut and for deciding where
+// a next_line ghost's leading break actually lands.
+export function isAtLineEnd(draft: string, selectionStart: number): boolean {
+  return selectionStart >= draft.length || draft[selectionStart] === "\n";
+}
+
+// R7 (#80): the backdrop paints three pre-wrap runs instead of {draft}
+// {ghost} appended at the end — this is the split, not a transform: the
+// three parts always concatenate back to
+// draft.slice(0, selectionStart) + ghost + draft.slice(selectionStart),
+// asserted in tests. Letting the textarea's own wrapping lay the ghost
+// out is what anchors it at the caret, mid-line or on a wrapped visual
+// line, without any pixel measurement.
+export interface GhostBackdropParts {
+  before: string;
+  ghost: string;
+  after: string;
+}
+
+export function ghostBackdropParts(
+  draft: string,
+  selectionStart: number,
+  ghost: string,
+): GhostBackdropParts {
+  return {
+    before: draft.slice(0, selectionStart),
+    ghost,
+    after: draft.slice(selectionStart),
+  };
+}
+
+// R7 (#80): typing (or a matching paste / IME commit) that prefixes the
+// ghost shrinks it instead of dismissing it — this is the pure decision,
+// called from the edit itself (onChange/beforeinput/compositionend) so
+// IME and paste go through the same rule as a single keystroke.
+export type ConsumeGhostPrefixResult =
+  | { outcome: "consume"; remaining: string }
+  | { outcome: "accept" }
+  | { outcome: "dismiss" };
+
+export function consumeGhostPrefix(
+  ghost: string,
+  inserted: string,
+): ConsumeGhostPrefixResult {
+  if (!inserted || !ghost.startsWith(inserted)) return { outcome: "dismiss" };
+  const remaining = ghost.slice(inserted.length);
+  return remaining.length > 0
+    ? { outcome: "consume", remaining }
+    : { outcome: "accept" };
+}
+
 // Whether a keydown event is just a modifier being pressed on its own (e.g.
 // the Option/Alt key down before the writer presses the bracket). Callers
 // must return early on this rather than falling through to "any key
@@ -1658,8 +1710,14 @@ export function lyricsCycleDirection(e: {
 // find...) still take the stale suggestion off screen ("clear", same as
 // before) but are NOT a decision about the suggestion, so nothing is logged
 // as a dismissal or a style rejection; it resolves as "superseded".
+//
+// R7 (#80) adds "consume": a plain keystroke that matches the next
+// character(s) of the ghost. Nothing is logged for it on its own — the
+// edit handler (onChange) re-runs consumeGhostPrefix against the actually
+// inserted text (robust to IME/paste) and shrinks the ghost, or logs
+// "accepted" if that empties it.
 export type LyricsKeydownOutcome =
-  "ignore" | "accept" | "cycle" | "dismiss" | "clear";
+  "ignore" | "accept" | "cycle" | "dismiss" | "clear" | "consume";
 
 const NAVIGATION_KEYS = new Set([
   "ArrowLeft",
@@ -1672,8 +1730,12 @@ const NAVIGATION_KEYS = new Set([
   "PageDown",
 ]);
 
-// Ctrl/Cmd + a single letter that does NOT edit the text (paste, cut, undo,
-// redo do).
+// Ctrl/Cmd + a single letter that does NOT edit the text (copy, select-all,
+// save, find, digit shortcuts, ...). Paste/cut/undo/redo (v/x/z/y) are
+// excluded here and handled by their own rules below: paste and cut depend
+// on content the keydown doesn't carry (resolved on the edit itself), and
+// undo/redo must run natively rather than dismiss (R7 (#80) — they used to
+// fall through to "dismiss", which fought the browser's own undo stack).
 function isNonEditingChord(e: {
   key: string;
   ctrlKey: boolean;
@@ -1684,6 +1746,50 @@ function isNonEditingChord(e: {
   return !"vxzy".includes(e.key.toLowerCase());
 }
 
+// Ctrl+Z / Cmd+Z / Ctrl+Y (any Shift state, i.e. including the common redo
+// chords) — let the native undo/redo run, then treat the suggestion as
+// stale rather than dismissing it as a style rejection.
+function isUndoRedoChord(e: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+}): boolean {
+  if (!e.ctrlKey && !e.metaKey) return false;
+  const key = e.key.toLowerCase();
+  return key === "z" || key === "y";
+}
+
+// → at end of line in LTR, or ← at end of line in RTL, with a collapsed
+// caret and a ghost showing, accepts exactly like Tab. Any modifier (other
+// than the bare key) is left to its native meaning (Shift-select,
+// word/line jump, ...) rather than hijacked into an accept.
+function isEndOfLineAcceptArrow(
+  e: {
+    key: string;
+    altKey: boolean;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+  },
+  ctx: KeydownContext,
+): boolean {
+  if (!ctx.hasSuggestion || !ctx.collapsed || !ctx.atLineEnd) return false;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+  return e.key === (ctx.rtl ? "ArrowLeft" : "ArrowRight");
+}
+
+export interface KeydownContext {
+  hasSuggestion: boolean;
+  cycled: boolean;
+  // displayGhostText, "" when hasSuggestion is false — only consulted to
+  // classify ordinary single-character typing as consume vs. dismiss.
+  ghost: string;
+  // Collapsed caret at the end of the current line (isAtLineEnd above).
+  atLineEnd: boolean;
+  collapsed: boolean;
+  rtl: boolean;
+}
+
 export function keydownAction(
   e: {
     key: string;
@@ -1692,14 +1798,39 @@ export function keydownAction(
     ctrlKey: boolean;
     metaKey: boolean;
     shiftKey: boolean;
+    // IME composition keydowns are ignored outright — the committed string
+    // is handled separately, on compositionend.
+    isComposing?: boolean;
+    keyCode?: number;
   },
-  ctx: { hasSuggestion: boolean; cycled: boolean },
+  ctx: KeydownContext,
 ): LyricsKeydownOutcome {
+  if (e.isComposing || e.key === "Process" || e.keyCode === 229) {
+    return "ignore";
+  }
   if (isModifierOnlyKey(e.key)) return "ignore";
   if (e.key === "Tab") return ctx.hasSuggestion ? "accept" : "ignore";
   if (lyricsCycleDirection(e) !== 0) return ctx.cycled ? "cycle" : "ignore";
-  if (NAVIGATION_KEYS.has(e.key) || isNonEditingChord(e)) return "clear";
-  return "dismiss";
+  if (isEndOfLineAcceptArrow(e, ctx)) return "accept";
+  if (NAVIGATION_KEYS.has(e.key)) return "clear";
+  if (isUndoRedoChord(e)) return "clear";
+  if (isNonEditingChord(e)) return "clear";
+  if (
+    e.key === "Backspace" ||
+    e.key === "Delete" ||
+    e.key === "Enter" ||
+    e.key === "Escape"
+  ) {
+    return ctx.hasSuggestion ? "dismiss" : "ignore";
+  }
+  // Paste (Ctrl/Cmd+V) and cut (Ctrl/Cmd+X): the actual content isn't known
+  // from the keydown, so let the native edit happen and decide consume vs.
+  // dismiss on the resulting onChange, same as IME.
+  if (e.ctrlKey || e.metaKey) return "ignore";
+  if (!ctx.hasSuggestion || e.key.length !== 1) return "ignore";
+  return consumeGhostPrefix(ctx.ghost, e.key).outcome === "dismiss"
+    ? "dismiss"
+    : "consume";
 }
 
 // Next word wins right after a finished word (cursor follows whitespace), or

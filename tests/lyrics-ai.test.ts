@@ -8,6 +8,7 @@ import {
   candidateIndicatorLabel,
   computeCandidateTarget,
   computeLineFitHint,
+  consumeGhostPrefix,
   currentCandidateHint,
   cycleCandidateIndex,
   cycleCandidateSet,
@@ -15,6 +16,8 @@ import {
   determineSuggestionMode,
   EMPTY_CANDIDATE_SET,
   formatFitHint,
+  ghostBackdropParts,
+  isAtLineEnd,
   isIdenticalRhymeWord,
   isModifierOnlyKey,
   keydownAction,
@@ -2452,11 +2455,14 @@ describe("isModifierOnlyKey", () => {
   });
 });
 
-// S8 (M1 leftover, R5 review): the pure decision LyricsTab's onKeyDown
-// delegates to — bare modifiers (including CapsLock) are ignored, Tab
-// accepts only when there's a suggestion, a real cycle (2+ candidates)
-// swallows the key, and a no-op cycle attempt (single candidate/next_word)
-// is also ignored rather than falling through to a dismiss.
+// S8 (M1 leftover, R5 review); extended R7 (#80): the pure decision
+// LyricsTab's onKeyDown delegates to — bare modifiers (including CapsLock)
+// are ignored, Tab accepts only when there's a suggestion, a real cycle
+// (2+ candidates) swallows the key, and a no-op cycle attempt (single
+// candidate/next_word) is also ignored rather than falling through to a
+// dismiss. R7 adds: IME composition, the →/← end-of-line accept, undo/redo
+// clearing instead of dismissing, and typed-prefix consume vs. mismatch
+// dismiss.
 describe("keydownAction", () => {
   const bracketRight = {
     key: "]",
@@ -2467,89 +2473,161 @@ describe("keydownAction", () => {
     shiftKey: false,
   };
 
+  // Shared base ctx — individual tests only override what they're
+  // exercising, same pattern as the base keydown event below.
+  const baseCtx = {
+    hasSuggestion: true,
+    cycled: false,
+    ghost: "",
+    atLineEnd: false,
+    collapsed: true,
+    rtl: false,
+  };
+
+  const baseKey = {
+    code: "",
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+  };
+
   it("ignores a bare modifier keydown, including CapsLock", () => {
-    const base = {
-      code: "",
-      altKey: false,
-      ctrlKey: false,
-      metaKey: false,
-      shiftKey: false,
-    };
+    expect(keydownAction({ ...baseKey, key: "Alt" }, baseCtx)).toBe("ignore");
+    expect(keydownAction({ ...baseKey, key: "CapsLock" }, baseCtx)).toBe(
+      "ignore",
+    );
+  });
+
+  it("ignores IME composition keydowns (isComposing, 'Process', or keyCode 229)", () => {
     expect(
       keydownAction(
-        { ...base, key: "Alt" },
-        { hasSuggestion: true, cycled: false },
+        { ...baseKey, key: "a", isComposing: true },
+        { ...baseCtx, ghost: "away" },
       ),
     ).toBe("ignore");
-    expect(
-      keydownAction(
-        { ...base, key: "CapsLock" },
-        { hasSuggestion: true, cycled: false },
-      ),
-    ).toBe("ignore");
+    expect(keydownAction({ ...baseKey, key: "Process" }, baseCtx)).toBe(
+      "ignore",
+    );
+    expect(keydownAction({ ...baseKey, key: "a", keyCode: 229 }, baseCtx)).toBe(
+      "ignore",
+    );
   });
 
   it("accepts on Tab only when there's a suggestion", () => {
-    const tab = {
-      key: "Tab",
-      code: "Tab",
-      altKey: false,
-      ctrlKey: false,
-      metaKey: false,
-      shiftKey: false,
-    };
-    expect(keydownAction(tab, { hasSuggestion: true, cycled: false })).toBe(
+    const tab = { ...baseKey, key: "Tab" };
+    expect(keydownAction(tab, { ...baseCtx, hasSuggestion: true })).toBe(
       "accept",
     );
-    expect(keydownAction(tab, { hasSuggestion: false, cycled: false })).toBe(
+    expect(keydownAction(tab, { ...baseCtx, hasSuggestion: false })).toBe(
       "ignore",
     );
   });
 
   it("cycles (and swallows the key) when a real cycle happened (2+ candidates)", () => {
-    expect(
-      keydownAction(bracketRight, { hasSuggestion: true, cycled: true }),
-    ).toBe("cycle");
+    expect(keydownAction(bracketRight, { ...baseCtx, cycled: true })).toBe(
+      "cycle",
+    );
   });
 
   // The bug this fixes: a single-candidate (or next_word) Alt+] used to
   // fall through to dismissSuggestion() and reject a real suggestion with
   // no character typed on Windows/Linux.
   it("ignores (does not dismiss) a no-op cycle attempt — single candidate or next_word", () => {
+    expect(keydownAction(bracketRight, { ...baseCtx, cycled: false })).toBe(
+      "ignore",
+    );
     expect(
-      keydownAction(bracketRight, { hasSuggestion: true, cycled: false }),
-    ).toBe("ignore");
-    expect(
-      keydownAction(bracketRight, { hasSuggestion: false, cycled: false }),
+      keydownAction(bracketRight, {
+        ...baseCtx,
+        hasSuggestion: false,
+        cycled: false,
+      }),
     ).toBe("ignore");
   });
 
-  it("dismisses on any other key", () => {
-    const other = {
-      key: "a",
-      code: "KeyA",
-      altKey: false,
-      ctrlKey: false,
-      metaKey: false,
-      shiftKey: false,
-    };
-    expect(keydownAction(other, { hasSuggestion: true, cycled: false })).toBe(
+  it("accepts on → at end of line in LTR with a collapsed caret and a ghost showing", () => {
+    const arrowRight = { ...baseKey, key: "ArrowRight" };
+    expect(
+      keydownAction(arrowRight, {
+        ...baseCtx,
+        ghost: "and roses",
+        atLineEnd: true,
+      }),
+    ).toBe("accept");
+  });
+
+  it("→ mid-line (not at end of line) clears instead of accepting", () => {
+    const arrowRight = { ...baseKey, key: "ArrowRight" };
+    expect(
+      keydownAction(arrowRight, {
+        ...baseCtx,
+        ghost: "and roses",
+        atLineEnd: false,
+      }),
+    ).toBe("clear");
+  });
+
+  it("accepts on ← at end of line in RTL", () => {
+    const arrowLeft = { ...baseKey, key: "ArrowLeft" };
+    expect(
+      keydownAction(arrowLeft, {
+        ...baseCtx,
+        ghost: "שלום",
+        atLineEnd: true,
+        rtl: true,
+      }),
+    ).toBe("accept");
+    // The LTR accept key, mid-document RTL: still just a caret move.
+    expect(
+      keydownAction(
+        { ...baseKey, key: "ArrowRight" },
+        { ...baseCtx, ghost: "שלום", atLineEnd: true, rtl: true },
+      ),
+    ).toBe("clear");
+  });
+
+  it("does not hijack → at end of line when a modifier is held, or the selection is a range", () => {
+    const ctx = { ...baseCtx, ghost: "and roses", atLineEnd: true };
+    expect(
+      keydownAction({ ...baseKey, key: "ArrowRight", shiftKey: true }, ctx),
+    ).toBe("clear");
+    expect(
+      keydownAction(
+        { ...baseKey, key: "ArrowRight" },
+        { ...ctx, collapsed: false },
+      ),
+    ).toBe("clear");
+  });
+
+  it("a letter that is a prefix of the ghost consumes; a mismatch dismisses", () => {
+    const ctx = { ...baseCtx, ghost: "away" };
+    expect(keydownAction({ ...baseKey, key: "a" }, ctx)).toBe("consume");
+    expect(keydownAction({ ...baseKey, key: "x" }, ctx)).toBe("dismiss");
+  });
+
+  it("dismisses on Backspace, Delete, and Enter regardless of the ghost", () => {
+    const ctx = { ...baseCtx, ghost: "away" };
+    expect(keydownAction({ ...baseKey, key: "Backspace" }, ctx)).toBe(
       "dismiss",
     );
+    expect(keydownAction({ ...baseKey, key: "Delete" }, ctx)).toBe("dismiss");
+    expect(keydownAction({ ...baseKey, key: "Enter" }, ctx)).toBe("dismiss");
+  });
+
+  it("dismisses on Escape", () => {
+    expect(
+      keydownAction(
+        { ...baseKey, key: "Escape" },
+        { ...baseCtx, ghost: "away" },
+      ),
+    ).toBe("dismiss");
   });
 
   it("navigation keys and non-editing Ctrl/Cmd chords 'clear' without counting as a dismissal (T3 review)", () => {
-    const base = {
-      code: "",
-      altKey: false,
-      ctrlKey: false,
-      metaKey: false,
-      shiftKey: false,
-    };
-    const ctx = { hasSuggestion: true, cycled: false };
+    const ctx = baseCtx;
     for (const key of [
       "ArrowLeft",
-      "ArrowRight",
       "ArrowUp",
       "ArrowDown",
       "Home",
@@ -2557,24 +2635,135 @@ describe("keydownAction", () => {
       "PageUp",
       "PageDown",
     ]) {
-      expect(keydownAction({ ...base, key }, ctx)).toBe("clear");
+      expect(keydownAction({ ...baseKey, key }, ctx)).toBe("clear");
     }
-    expect(keydownAction({ ...base, key: "c", metaKey: true }, ctx)).toBe(
+    expect(keydownAction({ ...baseKey, key: "c", metaKey: true }, ctx)).toBe(
       "clear",
     );
-    expect(keydownAction({ ...base, key: "a", ctrlKey: true }, ctx)).toBe(
+    expect(keydownAction({ ...baseKey, key: "a", ctrlKey: true }, ctx)).toBe(
       "clear",
     );
-    // Editing chords and ordinary typing remain real dismissals.
-    expect(keydownAction({ ...base, key: "v", metaKey: true }, ctx)).toBe(
-      "dismiss",
+    expect(keydownAction({ ...baseKey, key: "1", metaKey: true }, ctx)).toBe(
+      "clear",
     );
-    expect(keydownAction({ ...base, key: "z", ctrlKey: true }, ctx)).toBe(
-      "dismiss",
+  });
+
+  // R7 (#80): ⌘Z/Ctrl+Z/redo used to be classified as a dismiss (fighting
+  // the browser's own undo stack); it must now clear the stale suggestion
+  // and let undo/redo run natively.
+  it("undo/redo (Ctrl/Cmd+Z or +Y) clears instead of dismissing", () => {
+    const ctx = { ...baseCtx, ghost: "away" };
+    expect(keydownAction({ ...baseKey, key: "z", ctrlKey: true }, ctx)).toBe(
+      "clear",
     );
-    expect(keydownAction({ ...base, key: "Backspace" }, ctx)).toBe("dismiss");
-    expect(keydownAction({ ...base, key: "Escape" }, ctx)).toBe("dismiss");
-    expect(keydownAction({ ...base, key: "Enter" }, ctx)).toBe("dismiss");
+    expect(keydownAction({ ...baseKey, key: "z", metaKey: true }, ctx)).toBe(
+      "clear",
+    );
+    expect(
+      keydownAction(
+        { ...baseKey, key: "z", metaKey: true, shiftKey: true },
+        ctx,
+      ),
+    ).toBe("clear");
+    expect(keydownAction({ ...baseKey, key: "y", ctrlKey: true }, ctx)).toBe(
+      "clear",
+    );
+  });
+
+  // R7 (#80): paste/cut's actual content isn't known from the keydown
+  // alone — let the native edit happen and decide consume vs. dismiss on
+  // the resulting onChange instead of dismissing blind.
+  it("paste and cut (Ctrl/Cmd+V / +X) are not swallowed or dismissed on keydown", () => {
+    const ctx = { ...baseCtx, ghost: "away" };
+    expect(keydownAction({ ...baseKey, key: "v", metaKey: true }, ctx)).toBe(
+      "ignore",
+    );
+    expect(keydownAction({ ...baseKey, key: "x", ctrlKey: true }, ctx)).toBe(
+      "ignore",
+    );
+  });
+});
+
+describe("isAtLineEnd", () => {
+  it("is true at the end of the document", () => {
+    expect(isAtLineEnd("hello", 5)).toBe(true);
+  });
+
+  it("is true right before a newline", () => {
+    expect(isAtLineEnd("line one\nline two", 8)).toBe(true);
+  });
+
+  it("is false mid-line", () => {
+    expect(isAtLineEnd("line one\nline two", 4)).toBe(false);
+  });
+});
+
+describe("ghostBackdropParts", () => {
+  function assertRoundTrip(
+    draft: string,
+    selectionStart: number,
+    ghost: string,
+  ) {
+    const parts = ghostBackdropParts(draft, selectionStart, ghost);
+    expect(parts.before + parts.ghost + parts.after).toBe(
+      draft.slice(0, selectionStart) + ghost + draft.slice(selectionStart),
+    );
+    return parts;
+  }
+
+  it("splits mid-document", () => {
+    const parts = assertRoundTrip("verse one\nverse two", 15, "GHOST");
+    expect(parts).toEqual({
+      before: "verse one\nverse",
+      ghost: "GHOST",
+      after: " two",
+    });
+  });
+
+  it("splits mid-line", () => {
+    assertRoundTrip("the quick brown fox", 9, "silver");
+  });
+
+  it("splits at the start of the draft", () => {
+    assertRoundTrip("hello world", 0, "why ");
+  });
+
+  it("splits at the end of the draft", () => {
+    assertRoundTrip("hello world", 11, "!");
+  });
+
+  it("handles an empty draft", () => {
+    assertRoundTrip("", 0, "first line");
+  });
+
+  it("handles a multi-line ghost", () => {
+    assertRoundTrip("verse one", 9, "\nverse two\nverse three");
+  });
+});
+
+describe("consumeGhostPrefix", () => {
+  it("consumes a matching prefix, shrinking the ghost", () => {
+    expect(consumeGhostPrefix("row", "r")).toEqual({
+      outcome: "consume",
+      remaining: "ow",
+    });
+    expect(consumeGhostPrefix(" away", " ")).toEqual({
+      outcome: "consume",
+      remaining: "away",
+    });
+  });
+
+  it("dismisses on a mismatch", () => {
+    expect(consumeGhostPrefix("away", "x")).toEqual({ outcome: "dismiss" });
+  });
+
+  it("accepts when the inserted text fully consumes the ghost", () => {
+    expect(consumeGhostPrefix("a", "a")).toEqual({ outcome: "accept" });
+    expect(consumeGhostPrefix("row", "row")).toEqual({ outcome: "accept" });
+  });
+
+  it("dismisses on empty input", () => {
+    expect(consumeGhostPrefix("away", "")).toEqual({ outcome: "dismiss" });
   });
 });
 
@@ -3495,5 +3684,53 @@ describe("buildLyricsCandidatesPrompt", () => {
     });
     expect(system).toContain("endWord");
     expect(system).toContain("מועמדות");
+  });
+});
+
+// R7 (#80): the ghost must be a SOLID colour at >= 4.5:1 (WCAG AA, 12.5px)
+// on both --bg-0 and --bg-1 — the shipped `var(--accent)` at opacity 0.4
+// (~2.08:1 / ~2.10:1) failed this. WCAG relative-luminance/contrast math is
+// self-contained here: it's a one-off check of a design token, not
+// something any runtime code needs to compute.
+// Deviation from the spec's literal #c25e36 (75% accent/bg-0 mix): that
+// hex is 4.66:1 on --bg-0 as the spec states, but only 4.44:1 on --bg-1 —
+// short of the spec's own "floor: >= 4.5:1 on both" (§4.7). Bumped to a
+// 76% mix (#c45f37), which clears 4.5:1 on both backgrounds.
+describe("ghost text contrast (--ghost-text token)", () => {
+  const GHOST_TEXT = "#c45f37";
+  const BG_0 = "#0a0a0b";
+  const BG_1 = "#111114";
+
+  function srgbChannelToLinear(channel: number): number {
+    const c = channel / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+
+  function relativeLuminance(hex: string): number {
+    const n = parseInt(hex.slice(1), 16);
+    const r = srgbChannelToLinear((n >> 16) & 0xff);
+    const g = srgbChannelToLinear((n >> 8) & 0xff);
+    const b = srgbChannelToLinear(n & 0xff);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+
+  function contrastRatio(hexA: string, hexB: string): number {
+    const lA = relativeLuminance(hexA);
+    const lB = relativeLuminance(hexB);
+    const lighter = Math.max(lA, lB);
+    const darker = Math.min(lA, lB);
+    return (lighter + 0.05) / (darker + 0.05);
+  }
+
+  it("meets the >= 4.5:1 floor on --bg-0", () => {
+    expect(contrastRatio(GHOST_TEXT, BG_0)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("meets the >= 4.5:1 floor on --bg-1", () => {
+    expect(contrastRatio(GHOST_TEXT, BG_1)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("is well clear of the old accent-at-0.4-opacity colour (~2.08:1)", () => {
+    expect(contrastRatio(GHOST_TEXT, BG_0)).toBeGreaterThan(2.08);
   });
 });
